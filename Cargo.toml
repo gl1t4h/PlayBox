@@ -10,6 +10,7 @@ members = [
     "crates/tombox-viewer",
     "crates/tombox-disasm",
     "crates/tombox-xshader",
+    "crates/tombox-ps3",
     "crates/compat/compat-common",
     "crates/compat/xmem",
     "crates/compat/d3d12_xs",

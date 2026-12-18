@@ -1,0 +1,25 @@
+[package]
+name = "tombox-ps3"
+version = "0.1.0"
+edition = "2021"
+description = "PlayStation 3 port foundation: PS3 disc image (UDF/ISO9660), PARAM.SFO, ELF64 PPC64 and SELF inspection, Cell PPE interpreter, and fail-loud boot preflight. Zero dependencies."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "tombox_ps3"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ps3-inspect"
+path = "src/bin/ps3-inspect.rs"
+
+[[bin]]
+name = "ps3-boot"
+path = "src/bin/ps3-boot.rs"
+
+[[bin]]
+name = "ps3-run"
+path = "src/bin/ps3-run.rs"
+
+[dependencies]
+# Intentionally none: these parsers read untrusted game images and must stay auditable.

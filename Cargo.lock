@@ -192,6 +192,10 @@ name = "tombox-pe"
 version = "0.1.0"
 
 [[package]]
+name = "tombox-ps3"
+version = "0.1.0"
+
+[[package]]
 name = "tombox-rpf"
 version = "0.1.0"
 dependencies = [

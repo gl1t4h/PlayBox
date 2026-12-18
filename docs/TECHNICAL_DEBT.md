@@ -1,200 +1,142 @@
 # Technical Debt / Known Gaps / Unverified Assumptions
 
-Honest ledger. Updated continuously.
+Honest ledger for the PS3 port. Updated continuously.
 
-## Incomplete functionality
-- Loader, compat libraries, host services, graphics backend: **not started**
-  (intentionally — these follow the real binary's evidence per ADR-0002).
-- ~~`pe-inspect --json` omits exports, relocations, TLS~~ **RESOLVED**: JSON now
-  includes exports (named+ordinals), relocation type histogram, and TLS summary.
+## Not implemented
 
-## Independent validation done
-- `pe-inspect` cross-checked against **Microsoft `dumpbin`** on the same binary:
-  machine/sections/magic/entry-point/image-base/subsystem and the full import
-  module list all agree. (CLAUDE.md §3A — compare against independent tools.)
+- **Cell SPU emulation**: not started.
+- **Cell PPE interpreter gaps**: see "PPE interpreter (`ppc.rs`)" below.
+- **LV2 syscalls** (memory, threads, synchronization, timers, filesystem,
+  process): not started.
+- **PRX / NID system-library layer**: not started.
+- **RSX GPU backend** and shader translation: not started.
+- **SELF payload decryption / decompression**: out of scope for decryption;
+  zlib decompression of plaintext compressed segments is not implemented.
+- **RAGE RPF2/RPF3 package parsing**: not started. The test disc's `.rpf`
+  files are filler, so a parser cannot be validated against it.
+- **Audio, input, save data, networking**: not started.
 
-## Tests that should exist but don't yet
-- Base-relocation parser: a fixture asserting exact block/entry/type counts
-  (currently only exercised, not value-asserted).
-- TLS parser: a fixture asserting callback count on a binary with TLS callbacks.
-- A hand-built minimal PE32+ fixture for fully deterministic unit tests that do not
-  depend on `C:\Windows\System32`.
-- `cargo fuzz` / sanitizer builds not yet configured (MSVC target; consider a
-  property-test loop as an interim — the random/truncation tests partially cover this).
+## Parser limits and assumptions
 
-## Unverified assumptions (must confirm from binary)
-- **A1** The extracted EXE is a readable PE32+, not an encrypted blob. _[premise from user; verify first]_
-- **A2** Game code is native x64 needing no instruction translation. _[strong inference; confirm machine + .pdata]_
-- **A3** Imports reference console D3D12.x + GDK modules distinct from PC DLLs. _[expected; confirm]_
-- **A4** Host Zen 3 ISA is a superset of whatever the binary needs. _[likely; confirm via instruction scan]_
-- **A5** Fortnite = Unreal Engine; UE narrows the GDK surface at startup. _[expected; confirm engine version]_
+### Disc reader (`disc.rs`)
 
-## Architectural risks
-- **R1 (high)** Shader format: if shaders ship as Xbox microcode rather than DXIL,
-  the graphics path is dramatically harder. Unknown until the shader container is found.
-- **R2 (high)** D3D12.x semantic differences from PC D3D12 are NDA-gated; must be
-  reverse-engineered from usage. A shader translator alone is not enough.
-- **R3 (med)** GameOS/NT API behavior differences hidden behind familiar names.
-- **R4 (med)** No MSVC-CMake/clang on PATH; C++ interop (e.g. with host D3D12 headers)
-  will go through Rust's `windows` crate or a located MSVC toolchain, not system CMake.
-- **R5 (med)** Anti-cheat / online dependencies at startup could block a pure offline
-  boot; must map whether first-frame requires any network/service call (we will not
-  connect to production services).
-- **R6 (low/now)** 25.5 GB input: disk and iteration cost; keep derived analysis small.
+- UDF partition maps: physical (type 1) and metadata (type 2) are supported.
+  Virtual, sparable and other map types fail with an explicit unsupported
+  error.
+- Metadata partition mapping rule (blocks below the metadata file size map
+  through the metadata file; blocks at or above it map directly to the physical
+  partition) is observed on one disc (GTA IV BLUS30127). It matches the UDF
+  2.50 metadata partition model but has not been checked on a second disc.
+- UDF File Entries: tags 261 (File Entry) and 266 (Extended File Entry).
+  Allocation descriptor types 0 (recorded), 1/2 (not recorded, zero-filled) and
+  3 (long_ad) are handled. Extended attributes are skipped by length.
+- UDF directory sizes and file reads are capped (16 MiB for directories,
+  caller-provided limit for files) before allocation.
+- ISO9660 fallback: ASCII names, multi-extent merging. No Rock Ridge, Joliet or
+  El Torito support.
+- Path lookup is case-insensitive ASCII; `..` is rejected.
 
-## Environment constraints
-- No real Python interpreter (Store alias stub only).
-- `cmake`/`ninja`/standalone `clang`/`dumpbin` not on PATH (MSVC toolset present under
-  VS 2026 but not in the default shell environment).
+### PARAM.SFO (`sfo.rs`)
 
-## Network isolation (2026-11-17)
+- Formats `0x0204` (UTF-8 string) and `0x0404` (u32) are decoded; other formats
+  are preserved as raw bytes.
+- Keys and strings must be valid UTF-8; invalid data fails loudly.
 
-* **Incident:** once the title's online subsystems started (first reached on 2026-11-17 when
-  shader translation got the game past pipeline creation), the title issued real WinHTTP
-  requests that succeeded — at least analytics to `datarouter.ol.epicgames.com`. That
-  violated the project rule against contacting Epic production services. Runs before the
-  guard below (a handful, a few minutes each) had network access.
-* **Mitigation:** `compat-common::net_guard` now patches, inside the title process, the
-  Winsock name-resolution/connect/sendto entry points and WinHTTP connect/open/send so they
-  fail locally (installed on the first compat-layer call, i.e. before the online subsystem
-  starts; verified: "Unable to create WinHttp Connection, failing request").
-* **Known gaps:** `ConnectEx` to a literal IP is not intercepted; isolation is in-process
-  only (no OS firewall rule — the session is not elevated). A proper sandbox (AppContainer
-  without network capability, or a firewall rule) would be stronger.
+### ELF (`elf.rs`)
 
-## Audio
+- Reads headers only (ELF header, program headers, section headers, section
+  names). No symbol table, relocation, dynamic section or PRX module-info
+  parsing yet.
+- Requires ELF64, big-endian, `EM_PPC64`. Other machines/encodings are rejected
+  with an explicit message.
+- Extended section numbering (`e_shnum == 0` / `e_shstrndx == SHN_XINDEX`) is
+  not handled.
 
-* `acphal`: `IAcpHal` is an inert object (no SHAPE DSP): XMA voices never decode. No audio.
+### SELF (`self_file.rs`)
 
-## Shader translator (tombox-xshader) — unverified assumptions
+- Parses the plaintext wrapper only: SCE header, extended header, ELF header,
+  program headers, segment-info table, and section headers when they fall
+  inside the inspected prefix.
+- Does not decrypt or decompress payloads. Encrypted segments (key revision
+  other than `0x8000` and encryption field non-zero) and zlib-compressed
+  segments are reported as unsupported.
+- The boot preflight reads the first 1 MiB of `EBOOT.BIN`. A real SELF whose
+  section headers lie beyond 1 MiB gets a note and no section list; the ELF
+  header, program headers and segment-info table are normally inside the first
+  MiB.
+- The segment-info table entry count is assumed to equal `e_phnum` (documented
+  on psdevwiki: one entry per ELF program header).
 
-* Typed-buffer element type (float vs integer) is inferred from use (`infer_tbuf_types`):
-  linear scan, majority vote, float when there is no evidence. Agrees with the PC build's
-  declarations on the comparable pairs (`xpair --decls`), but it is a heuristic. Signed vs
-  unsigned is not recovered reliably (declared `uint4` unless a signed operation is seen);
-  a `uint` declaration over an `SINT` view is formally a type mismatch in D3D12.
-* Typed *textures* are always declared float; the PC reference shows a few `Texture2D<uint>`
-  / `Texture3D<uint>` (7 of 4,553 pairs) that are therefore wrong.
-* Register slots differ between the Xbox and PC compilers in a sizeable share of shaders, and
-  the pairing key (stage + layout hashes + signature names) often pairs different
-  permutations; reference comparison by execution needs a stricter key.
-* **Structured-buffer element size is a heuristic** (`sbuf_words`): 1 dword touched → 4
-  bytes, 2..7 → 16, else rounded up to 16. Derived from one title's PC build. A buffer with
-  stride 8/12/20/…, or a 16-byte buffer of which a shader reads only the first dword, will be
-  addressed wrongly and silently. Proper fix: the runtime knows the real stride when the
-  view is created; either validate it against the bound shader and report mismatches, or
-  feed strides to the shader. Not started.
-* `precise` is applied to position outputs only; other depth-equality dependencies (e.g.
-  pixel-shader depth output) are not covered.
-* Scalar buffer loads (`s_buffer_load`) are read as structured-buffer accesses only when the
-  descriptor is unambiguously from the SRV/UAV table; with several candidate descriptors they
-  are still treated as constant-buffer reads, which is wrong if one candidate is a buffer.
-  The structured read declares a 4-dword element and indexes past it when the real stride is
-  larger (works with DXC's raw-buffer lowering; not guaranteed by HLSL).
-* MUBUF store opcodes 0x1e/0x1f were swapped by analogy with the load pair; unverified.
-* Indexed constant-buffer arrays assume a 16-byte element stride.
-* Compute thread-group id registers are assumed to follow the user-data SGPRs.
-* PS entry ABI assumes perspective-centre barycentrics in v0/v1 and position in v2..v5.
-* `v_readfirstlane` / `v_mbcnt` / `s_bcnt1(exec)` are translated under a one-lane-per-
-  invocation model (exact only when the compiler used them for wave-level bookkeeping).
-* Translated output has not yet been validated against rendered pixels.
+### PPE interpreter (`ppc.rs`)
 
-## Placed textures / texel mirroring (2026-11-17)
+- Supported subset: integer arithmetic and carry/overflow, compares, logical,
+  rotate/shift (word and doubleword; word rotates follow the 64-bit ROTL32
+  and MASK(MB+32, ME+32) rules), branches (`b`, `bc`, `bclr`, `bcctr`), CR
+  logical ops, `mcrf`, big-endian integer loads/stores (byte, halfword, word,
+  doubleword, byte-reversed, indexed and update forms), D-form floating-point
+  loads/stores and basic arithmetic/compare/conversion, `mfspr`/`mtspr` for
+  LR, CTR and XER, `mfcr`/`mtcrf`, and cache/sync hints as no-ops. `mullw`
+  writes the full 64-bit product of the low-order 32 bits. Store-with-update
+  forms and FP load-with-update forms are invalid only for RA=0, so RA=RS
+  (`stwu`/`stdu` prologues) and RA=FRT (`lfsu f1,4(r1)`) are valid; integer
+  load-with-update forms reject RA=0 or RA=RT.
+- Floating point: `frsp`, `fctiw` and `fcfid` honor FPSCR[RN]; `fctiwz`
+  truncates. `stfs`/`stfsu` use the Power ISA `SINGLE` storage conversion:
+  the fraction is truncated regardless of FPSCR[RN], values with double
+  exponents 874..=896 are denormalized, larger magnitudes copy the
+  exponent/fraction bits as the ISA defines (wrapping for out-of-range
+  values), and values below the denormal range store ±0 (an ISA-undefined
+  result). Arithmetic (`fadd`, `fsub`, `fmul`, `fdiv`, `fsqrt`, fused
+  multiply-add) supports only round-to-nearest-even and fails loudly for
+  other RN modes. `fctiw`/`fctiwz` saturate to `0x7fff_ffff`/`0x8000_0000`
+  and map NaN to `0x8000_0000`. FPSCR exception flags and traps
+  (VX/FEX/FX/OX/UX/ZX) are not modelled.
+- `mfocrf` is decoded as `mfcr` (all CR fields are returned; the ISA leaves
+  the unselected bits undefined).
+- Fails loudly: `sc` (no LV2 system layer), privileged instructions (`mfmsr`,
+  `mtmsr`, `rfi`, TLB ops), atomic reservations (`lwarx`, `stwcx.`, `ldarx`,
+  `stdcx.`), `mftb` and other SPRs, `dcbz`, `fres`/`frsqrte`, indexed
+  floating-point loads/stores, FP `Rc=1`, `lmw`/`stmw`, non-default FPSCR
+  rounding for arithmetic, invalid forms (`mulh*` with OE=1, integer load
+  update with RA=0 or RA=RT, store or FP load update with RA=0), taken traps,
+  division by zero or signed overflow with OE=0, unmapped memory, and every
+  unsupported opcode. Division by zero or signed overflow with OE=1 sets
+  OV/SO and leaves RT unchanged (the ISA leaves RT undefined).
+- No exceptions/interrupts, MMU/address translation, alignment exceptions
+  (unaligned multi-byte accesses succeed), privilege levels, multi-threading,
+  time base, vector/AltiVec or SPU execution.
+- `ppc.rs` is one large module; load/store handling uses shared helpers
+  (`gpr_load`, `gpr_store`, `fp_load`, `fp_store`), but splitting
+  memory/integer/FP code is future cleanup.
+- `Ppc64::load_elf` accepts only plain ELF64 `ET_EXEC` `PT_LOAD` segments.
+  `ET_DYN`/PRX loading, relocations, dynamic linking and NID resolution are not
+  implemented. The stack is a fixed 1 MiB region below `STACK_TOP`.
+- The interpreter is single-threaded and has no code cache; cache management
+  instructions are no-ops.
 
-- **State assumption.** Uploads transition the PC texture from its *creation* state to
-  COPY_DEST and back; the title's own barriers are not tracked. Wrong if the title has moved
-  the texture to another state when the upload list runs.
-- **No write notification.** Changes are found by hashing title memory each frame under a
-  byte budget (96 MiB new, 8 MiB re-check). A changed texture can lag by several frames, and
-  the scan costs CPU every frame. Write-watch (`MEM_WRITE_WATCH`) would be the proper fix.
-- **Racy reads.** Title threads write while we read (repaired on a later frame); a decommit
-  racing the read would fault.
-- **Streamed mips.** Subresources whose memory is not committed are skipped; the PC texture's
-  corresponding mips hold undefined data until the title maps them. Whether the title limits
-  sampling to resident mips has not been checked.
-- **Not mirrored:** Texture3D, multi-plane formats, render-target/depth placed textures.
-- **Layout source.** Element offsets come from the dump's real `xg_xs.dll` (vtable slots
-  verified by probe for layout 261 only; other tile modes untested).
-- **Extended sampler (slot 61).** Fields +0x3C/+0x54 of the Xbox desc are ignored.
-- **XALLOC_ATTRIBUTES** bit layout is recalled from the public XDK header and matches the two
-  attribute values seen; not checked against a header in this repo. Page size / memory type
-  fields are ignored.
+### Boot preflight (`boot.rs`)
 
-## Network redirect mode (2026-11-17)
+- Checks `PS3_DISC.SFB`, `PARAM.SFO`, `.rpf` headers anywhere under
+  `PS3_GAME/USRDIR` (recursive walk; 38 packages on the test disc), `EBOOT.BIN`
+  and the execution backend.
+- RPF header check only tests the `RPF` + digit magic; it does not parse the
+  archive.
+- The "execution backend" step always fails until SPU emulation, an LV2/PRX
+  system layer and an RSX GPU backend exist; the PPE interpreter alone cannot
+  run a PS3 title.
 
-- Policy (owner's instruction): traffic may leave the machine only towards
-  `horizon.halcy0n.net`; never Epic. Enforced in-process only — no OS firewall rule.
-- Not covered: `ConnectEx` to a literal IP, any resolver path that bypasses the hooked
-  ws2_32 / WinHTTP exports, other processes.
-- The Host header and TLS server name become the redirect host; the originally requested
-  host name is not forwarded to the server (the server cannot tell which Epic service a
-  request was meant for except by path).
-- Non-WinHTTP TLS clients in the title (if any) will see a certificate for the redirect
-  host while expecting another name; untested.
-- Literal-IP destinations other than loopback / the redirect host's addresses are refused,
-  including LAN addresses.
+## Test disc caveat
 
-## Shader translator (2026-11-17, offline pass)
+The provided GTA IV PS3 ISO has valid metadata (`PARAM.SFO`, `PS3_DISC.SFB`,
+PNG/AT3/PUP headers) but its executable and package payloads (`EBOOT.BIN` and
+all 38 `.rpf` files, 3 top-level plus 35 under `ps3/audio/sfx/`) are
+high-entropy filler with no SELF, ELF or RPF magic. The SELF/ELF/RPF paths
+therefore have only synthetic-fixture coverage, not real-game coverage. The
+PPE interpreter is tested with the hand-built fixture
+`crates/tombox-ps3/tests/fixtures/ppc64-sum.elf`, not with real PS3 game code.
 
-- "Translates" and "compiles" are established for the archive (sweep pending completion);
-  **semantic correctness is not**. No translated shader has been compared against reference
-  output.
-- Structured-buffer accesses with a run-time byte offset assume the declared element size
-  equals the view's stride.
-- Optimistic descriptor join: a register holding a descriptor on one incoming path and
-  unknown on the other is treated as the descriptor.
-- Wave reductions map to `WaveActiveMin/Max`; host wave composition differs from the
-  console's 64-lane waves (as HLSL permits). FXC fallback cannot compile these.
-- Image atomics other than add/umax, and reductions other than f32 min/max, are refused.
-- DXC-compiled graphics pipelines are untested in the game.
+## Legacy Xbox code
 
-## Shader outputs and texel types (2026-11-19)
-
-- **Colour-export tail is assumed to be replaced per target format on console.** The
-  translator exports the operands of the two pack instructions in front of a compressed
-  colour export instead of the packed halves. Evidence: the same tail appears on `uint4`
-  outputs, where the literal behaviour cannot work. The replacement itself was not observed.
-  Consequence if wrong: float targets get more precision than the console; no other effect.
-- **Texel type of textures is inferred from use** (integer vs float), like typed buffers.
-  No evidence = float. Agrees with the PC declarations on every paired shader checked, but
-  the pairing covers a fraction of the archive.
-- **Binding trace cost.** Diagnostic only; it holds a reference on every buffer and a map
-  entry per descriptor. Not suitable for normal runs as written. The same tracking is what
-  a run-time check of structured-buffer strides would need.
-
-## Second title asset tools (tools/rage)
-- Normal encoding chosen per model by fit to face normals because the shader's top-bit branch
-  disagrees with the observed data (unresolved).
-- Model structure (`drawable.py`): shader group, shaders, parameter tables, models and
-  geometries decoded by pointer-following; parameter names are hashes, only DiffuseTex and
-  SpecularTex named. Other texture roles (normal, specular, masks, terrain layers 2+, the
-  overlay slot 0x7485dafb of layered shaders) are not applied; layered materials show layer 1.
-  `modelexport.py` (OBJ export) still uses the older vertex-count pairing.
-- Texture packs: 14% of textures use a BC-aware chunk codec (values 1-7 track BC1-BC7) with
-  no available decoder; layout choice (d1 bits 24-26: 0 -> 0x2, 1-3 -> 0x105) is from visual
-  checks; cube maps not untiled; ~1.8% of records' page spans are smaller than their declared
-  mip chain; R8G8B8A8 records unconfirmed; fields marked unknown in `ttpf.py`.
-- `levels.rpf`: indexed in full by `rpf-index` (no extraction), but placement records are found
-  by scanning, not via the map resource header; LOD hierarchy, flags and the per-file constant
-  undecoded. 5.5% of world placements name a model carried by no file in the package; 110k name
-  a model only inside multi-model (LOD dictionary) files, whose part -> name split is not
-  decoded; ~400k (5,351 files) lie within 250 m of the origin, presumably interiors in local
-  space, with no decoded world placement.
-- UE importer (`ue/Plugins/TomBoxLevelImport`): mirrored transforms not yet checked visually
-  in the editor; opaque materials only (decal alpha not used); no collision or lightmap UVs;
-  synchronous import (about 0.5 s per model).
-- Map viewer (`tools/rage/mapview`): colour texture only (see above); level of detail by
-  model name and distance band per tile, not the game's parent links; interiors left out.
-- Texture chunk codecs other than zlib (14% of textures): no decoder exists in the dump (no
-  BCPack or similar code in any DLL, executable or the OS image); blocked, not guessed.
-- Short texture records (~3.6%): layouts extend past the next texture's first page. Reading
-  past it while avoiding other textures' footprints recovers many, but ~25% of a visual
-  sample stayed garbled even inside their own span; no field separates them. Unsupported.
-- LOD hierarchy: placement +0x58/+0x5a look like (dependency index, parent index); section
-  0x4a of a map is a list of other maps' name hashes (from section 0xd3593fa6, +0x08). The
-  parents found that way are `_lod` models (897/906) but no closer to their children than an
-  off-by-one baseline, and most +0x58 values exceed the list: not decoded.
-- Interiors: 5,278 near-origin files, only 34 with the map header section; no world
-  placement record for them found (the 368-byte section 0xba049770 is not it).
-- Python, single-threaded; position/UV/normal only (colour, tangent streams ignored).
-- DXC: some generated compute shaders take > 2 minutes or time out (9 of 400 at 300 s).
+The Xbox-era crates, `analysis/`, `tools/` and `ue/` remain in the tree for
+reference. They are not part of the PS3 port and are not used by
+`crates/tombox-ps3`. Their old progress record is archived under `docs/xbox/`.

@@ -1,0 +1,129 @@
+# PlayStation 3 Platform Research
+
+**Evidence tags.** `[OBS]` observed in the test disc or binary · `[DOC]`
+authoritative public documentation · `[PUB]` credible public/community
+documentation · `[INF]` inferred from multiple observations · `[HYP]`
+hypothesis to verify.
+
+## 1. CPU and execution model
+
+- `[DOC]` The Cell Broadband Engine has one 64-bit PowerPC Processing Element
+  (PPE) with two hardware threads and eight Synergistic Processing Elements
+  (SPUs). One SPU is disabled for yield and one is reserved for the OS, leaving
+  seven usable and six available to games. The PPE is big-endian.
+  (psdevwiki CELL BE; Wikipedia PlayStation 3 technical specifications)
+- `[DOC]` The SPU has its own instruction set and a 256 KiB local store; it is
+  not PowerPC code.
+- `[INF]` An x86-64 CPU cannot execute PPC64 big-endian or SPU instructions.
+  PS3 game code therefore needs CPU emulation or recompilation. TomBox's Xbox
+  model (native x86-64 execution) does not apply.
+
+## 2. GPU
+
+- `[PUB]` The RSX is an NVIDIA/Sony GPU of the NV47/7800 class with 256 MB
+  GDDR3. It consumes a PS3-specific command stream and shader programs, not
+  Direct3D 12 or DXBC. (psdevwiki RSX)
+
+## 3. Executables: SELF and ELF64
+
+- `[PUB]` PS3 executables are ELF64, big-endian (`ELFDATA2MSB`), machine
+  `EM_PPC64` (21). `ET_EXEC` (2) is used for applications; `ET_DYN` (3) for PRX
+  modules. (PPC ELF64 ABI; psdevwiki SELF - SPRX)
+- `[PUB]` A retail executable is wrapped in a SELF (Signed ELF). The plaintext
+  wrapper starts with a 0x20-byte SCE header:
+
+  | Offset | Size | Field |
+  |---|---|---|
+  | 0x00 | 4 | magic `SCE\0` (`0x53434500`) |
+  | 0x04 | 4 | version (2 for PS3) |
+  | 0x08 | 2 | key revision / attribute (`0x8000` = fake/debug) |
+  | 0x0A | 2 | header type (1 = SELF) |
+  | 0x0C | 4 | metadata offset |
+  | 0x10 | 8 | header length |
+  | 0x18 | 8 | data length |
+
+- `[PUB]` The extended header at 0x20 is 0x50 bytes and holds absolute file
+  offsets: extended header version (3 for PS3), program identification header,
+  ELF header, program headers, section headers, segment extended header
+  (segment info), version header, supplemental header offset and size.
+- `[PUB]` The segment extended header table has one 0x20-byte entry per ELF
+  program header: data offset u64, data size u64, compression u32 (1 = plain,
+  2 = zlib), unknown u32, encryption u64 (0 = unrequested, 1 = completed,
+  2 = requested). (psdevwiki SELF - SPRX; scetool `sce.h`)
+- `[PUB]` The ELF header, program headers, section headers and segment info
+  table are in the plaintext wrapper. `PT_LOAD` payloads may be AES-encrypted
+  and/or zlib-compressed.
+- `[PUB]` PRX modules embed module info in the first `PT_LOAD` segment and
+  import/export libraries by 32-bit NIDs. (psdevwiki PRX, NID)
+- `[OBS]` The test disc's `EBOOT.BIN` does not start with `SCE\0` or `\x7fELF`;
+  its first 1 MiB has entropy 7.9998 bits/byte. It is filler, not a SELF.
+
+## 4. PARAM.SFO
+
+- `[OBS]` The test disc's `PS3_GAME/PARAM.SFO` (1,040 bytes) has magic bytes
+  `00 50 53 46` (`\0PSF`), version `0x00000101`, key table start 212, data
+  table start 336, 12 entries. All integers are little-endian.
+- `[DOC]` Entry layout (16 bytes): key offset u16, data format u16, data length
+  u32, data max length u32, data offset u32. Format `0x0204` is a NUL-terminated
+  UTF-8 string (length includes the NUL); `0x0404` is a 32-bit unsigned integer.
+  (psdevwiki PARAM.SFO)
+- `[OBS]` Observed values: `TITLE` = "Grand Theft Auto IV", `TITLE_ID` =
+  "BLUS30127", `VERSION` = "01.01", `APP_VER` = "01.00", `PS3_SYSTEM_VER` =
+  "02.1700", `BOOTABLE` = 1, `CATEGORY` = "DG", `PARENTAL_LEVEL` = 9,
+  `RESOLUTION` = 29, `SOUND_FORMAT` = 263.
+
+## 5. Disc layout
+
+- `[DOC]` PS3 game discs use `PS3_DISC.SFB` at the root, `PS3_GAME/PARAM.SFO`
+  and `PS3_GAME/USRDIR/EBOOT.BIN`. (psdevwiki PS3_DISC.SFB, disc template)
+- `[OBS]` The test disc is a hybrid ISO9660 + UDF image. The UDF filesystem is
+  authoritative:
+  - Anchor Volume Descriptor Pointer at sector 256 (tag id 2, version 3).
+  - Main volume descriptor sequence at sector 32: PVD (id 1), PD (id 5), LVD
+    (id 6), terminator (id 8).
+  - Partition Descriptor: partition 0 starts at sector 416, length 5,510,847
+    sectors.
+  - Logical Volume Descriptor: 2048-byte blocks, two partition maps:
+    map 0 = physical partition, map 1 = metadata partition
+    (`*UDF Metadata Partition`), metadata file location 0, mirror 5,510,816,
+    no bitmap, allocation unit 32, alignment unit 32.
+  - Metadata file: File Entry at partition block 0, 524,288 bytes (256 blocks)
+    starting at partition block 32.
+  - File Set Descriptor at metadata block 0; root directory File Entry at
+    metadata block 2; root directory data (FIDs) at metadata block 3.
+  - File Entries in the metadata partition use short allocation descriptors.
+    Blocks below the metadata file size (256) map through the metadata file;
+    blocks at or above it map directly to the physical partition. This is how
+    `PARAM.SFO` (block 289 -> sector 705) and `EBOOT.BIN` (block 5,339,930 ->
+    sector 5,340,346) resolve.
+- `[OBS]` ISO9660 directory records agree with the UDF file locations for the
+  files checked. Large files use multi-extent records (`CNT.bik`, `weazel.bik`).
+
+## 6. RAGE packages (GTA IV)
+
+- `[PUB]` GTA IV uses RAGE package (`.rpf`) archives. RPF2/RPF3 headers are
+  20 bytes: magic u32, TOC size u32, entry count i32, unknown i32, encrypted
+  u32; the table of contents starts at 0x800. RPF3 magic is ASCII `RPF3`
+  (`52 50 46 33`). Community sources assign RPF2 to base GTA IV and RPF3 to
+  GTA IV Audio / MCLA; confirm per archive. (GTAMods RPF archive; ThirteenAG
+  GTAIV.EFLC.FusionFix rpfloader)
+- `[OBS]` On the test disc, all 38 `.rpf` files (3 top-level plus 35 under
+  `ps3/audio/sfx/`) do not start with `RPF` + digit; their first 64 KiB have
+  entropy 7.9966 to 7.9977 bits/byte. They are filler, so RPF parsing cannot be
+  validated on this disc.
+
+## 7. References
+
+- psdevwiki: Certified File — https://www.psdevwiki.com/ps3/Certified_File
+- psdevwiki: SELF - SPRX — https://www.psdevwiki.com/ps3/SELF_-_SPRX
+- psdevwiki: PARAM.SFO — https://www.psdevwiki.com/ps3/PARAM.SFO
+- psdevwiki: PS3_DISC.SFB — https://www.psdevwiki.com/ps3/PS3_DISC.SFB
+- psdevwiki: CELL BE — https://www.psdevwiki.com/ps3/CELL_BE
+- psdevwiki: RSX — https://www.psdevwiki.com/ps3/RSX
+- psdevwiki: PRX — https://www.psdevwiki.com/ps3/PRX
+- psdevwiki: NID — https://www.psdevwiki.com/ps3/NID
+- scetool `sce.h` — https://github.com/naehrwert/scetool/blob/master/sce.h
+- PowerPC ELF64 ABI — https://refspecs.linuxfoundation.org/ELF/ppc64/PPC-elf64abi-1.9.pdf
+- GTAMods RPF archive — https://gtamods.com/wiki/RPF_archive
+- Power ISA 3.1B — https://wiki.raptorcs.com/w/images/d/d3/OPF_PowerISA_v3.1B.pdf
+- IBM Documentation: PowerPC instruction set — https://www.ibm.com/docs/en/aix/7.2.0

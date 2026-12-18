@@ -1,66 +1,39 @@
-# Compatibility Matrix
+# Compatibility Matrix — PlayStation 3 port
 
-Derived from the **actual imports** of `FortniteClient-XSX-Shipping.exe` (67 modules /
-670 functions) and the exports of the Xbox system DLLs in `EmbeddedXvd/Windows/System32/`.
-Raw per-DLL data: `analysis/fortnite_exe.json`, `analysis/syslib/*.json`.
+Status of each subsystem. Evidence levels: observed, documented, implemented,
+compiles, unit-tested, integration-tested, verified against the target.
 
-## Evidence levels (CLAUDE.md §1)
-1 Observed · 2 Documented · 3 Inferred · 4 Hypothesized · 5 Implemented · 6 Compiles ·
-7 Unit-tested · 8 Integration-tested · 9 Verified vs target · 10 End-to-end.
-Everything in the module matrix below is **level 1 (observed)** for the dependency facts;
-no implementation exists yet.
+## Subsystems
 
-## Module strategy matrix
+| Subsystem | State | Evidence | Notes |
+|---|---|---|---|
+| Disc image (UDF 2.50 + metadata partition) | implemented, unit-tested, run on GTA IV disc | observed on test disc | physical + metadata partition maps; ISO9660 fallback |
+| PARAM.SFO | implemented, unit-tested, run on GTA IV disc | observed + documented | 12 entries parsed on test disc |
+| ELF64 big-endian PPC64 | implemented, unit-tested | documented | header, program headers, section headers; synthetic fixture only |
+| SELF wrapper (plaintext headers) | implemented, unit-tested | documented | no decryption or decompression; synthetic fixture only |
+| Boot preflight | implemented, run on GTA IV disc | observed | fails loudly; exit code 1 on test disc |
+| RAGE RPF2/RPF3 packages | not started | documented | test disc payloads are filler, cannot validate |
+| PRX module info / NID tables | not started | documented | |
+| ELF64 `ET_EXEC` loader | implemented, unit-tested | documented | maps `PT_LOAD` segments and a 1 MiB stack; `ET_DYN`/PRX rejected |
+| Cell PPE interpreter (PPC64 big-endian, integer/FP subset) | implemented, unit-tested, runs small test ELF | documented | unsupported instructions/forms, SPRs, traps, non-default FP rounding for arithmetic and `sc` fail loudly; `stfs` truncates like the ISA; FPSCR exception flags and alignment exceptions not modelled |
+| Cell SPU | not started | documented | |
+| LV2 syscalls | not started | documented | |
+| cellOS PRX HLE libraries | not started | documented | |
+| RSX GPU backend | not started | documented | |
+| RSX shader translation | not started | documented | |
+| Audio | not started | | |
+| Input | not started | | |
+| Save data / storage | not started | | |
 
-Legend — Plan: **BindOS** (forward to the real Windows DLL), **Reuse** (ship/forward to a
-PC redistributable of the same component), **Reimpl** (write our own), **Stub** (minimal
-no-op/offline impl to pass startup), **Translate** (reimpl that maps onto a host API).
+## First test title: Grand Theft Auto IV (USA), BLUS30127
 
-| Module | Used by EXE | Role | Plan | Difficulty | Notes |
-|---|---|---|---|---|---|
-| `api-ms-win-core-*` (≈36) | many | Win32 API-Sets (kernel/sync/file/mem/thread…) | BindOS | low* | *per-symbol behaviour check vs desktop |
-| `api-ms-win-crt-*` (≈12) | many | UCRT | BindOS | low | desktop UCRT |
-| `ext-ms-win-rtcore-ntuser-window/message` | 9 | Windowing + message loop | BindOS→`user32` | low-med | map Xbox rtcore ntuser to real user32 |
-| `msvcp140` / `vcruntime140(_1)` | — | MSVC C++ runtime | Reuse | none | shipped with the game |
-| `bcrypt`, `crypt32` | few | Crypto | BindOS | low | desktop equivalents |
-| `ws2_32` | ord | Winsock | BindOS | low | standard |
-| `winhttp` | few | HTTP | BindOS | low | desktop equivalent |
-| `mfplat`, `mfreadwrite` | few | Media Foundation (movies) | BindOS | low-med | desktop MF; not needed for first frame |
-| `d3d12_xs.dll` | 6 | **Xbox D3D12** | **Translate**→PC `d3d12.dll` | **HIGH** | std COM interfaces + Xbox ext (`D3D12XboxCreateDevice`, `DXGIXPresentArray`, `D3DFlushEntireCpuCache`, `D3D12ConfigureVirtualMemoryX`) |
-| `xg_xs.dll` | 1 | RDNA2 tiling/swizzle/DCC math | Reimpl / bypass | **MED-HIGH** | `XGCreateTextureComputer`; self-contained math, no HW dep |
-| `xmem.dll` | 10 | Memory allocator | Reimpl→VirtualAlloc2/D3D12 heaps | MED | `XMemAlloc/Virtual/PhysicalPages`; thin over ntdll |
-| `GameInput.dll` | 1 | Input (IGameInput) | Reuse PC GameInput / Reimpl→XInput | MED | `GameInputCreate` (COM factory) |
-| `XAudio2_9.dll` | 5 (ord #1,2,4,5,6) | Audio | Reuse PC XAudio2_9 | MED | ordinals match PC: `XAudio2Create`,`CreateAudioReverb`,`CreateFX`,`X3DAudioCalculate`,`X3DAudioInitialize` |
-| `AcpHal.dll` | 6 | Xbox audio-DSP HAL | Stub/software | LOW-MED | `ApuAlloc`,`AcpHalCreate`,…; no PC ACP, route to software mix |
-| `XCRDAPI.dll` | 1 | **DirectStorage** | Reuse PC DirectStorage / Reimpl file-backed | MED | `DStorageGetFactory`; for `.ucas` IoStore streaming |
-| `dxcompiler_xs.dll` | 1 | Runtime DXIL compiler (DXC) | Reuse PC `dxcompiler.dll` | LOW-MED | `DxcCreateInstance` |
-| `xgameruntime.dll` | **dynamic** | GDK services dispatcher | Reimpl | MED-HIGH | `QueryApiImpl` dispatch; loader must intercept its LoadLibrary |
-| `EOSSDK-XboxOneGDK-Shipping.dll` | 48 | Epic Online Services | Stub (offline) | LOW→HIGH | 48 fns, mostly RTC/voice + Platform init; stub to pass startup |
-| `GameChat2.dll` | delay | GDK chat | Stub | LOW | delay-loaded |
+| Check | Result |
+|---|---|
+| Disc image opens | yes — UDF, volume "GRAND THEFT AUTO IV", 11,287,068,672 bytes |
+| `PS3_DISC.SFB` | valid — magic `.SFB`, version `0x00010000` |
+| `PARAM.SFO` | valid — TITLE "Grand Theft Auto IV", TITLE_ID BLUS30127, VERSION 01.01, APP_VER 01.00, PS3_SYSTEM_VER 02.1700, BOOTABLE 1 |
+| `PS3_GAME/USRDIR/EBOOT.BIN` | **not a SELF or ELF** — high-entropy filler (7.9998 bits/byte) |
+| 38 `.rpf` packages (3 top-level, 35 under `ps3/audio/sfx/`) | **no RPF header** — high-entropy filler (~7.997 bits/byte) |
+| Boot preflight | **cannot boot** — 2 blockers (EBOOT.BIN, RAGE packages); execution backend not reached |
 
-\* "low*" = the API-set *contract* is standard, but Xbox GameOS implementations may diverge
-behind identical names; each must be validated, not assumed (CLAUDE.md principle; assumption A3).
-
-## Shortest path to a first frame (implied ordering)
-1. **Loader** (map + DIR64 relocs + TLS + SEH + import resolution/redirection).
-2. **BindOS** the ~52 standard modules; **Stub** EOS/GameChat/xgameruntime-nonessential.
-3. **`xmem`** (memory) + GDK bootstrap enough for `FEngineLoop::PreInit`.
-4. **`d3d12_xs`→PC D3D12 translation** + **`xg_xs`** + windowing for `RHIInit`/device.
-5. First `DXGIXPresentArray`→ present.
-
-## GDK service surface (XGameRuntime)
-Not exposed as named imports; reached via `xgameruntime.dll!QueryApiImpl` after a dynamic
-load. The concrete XTaskQueue/XUser/XGameSave/etc. functions the title pulls will be
-enumerated by (a) tracing `QueryApiImpl` call sites in the EXE using the symbol DB, or
-(b) runtime instrumentation once the loader runs. **TBD — not yet enumerated.**
-
-## Toolkit capabilities (verified, not game APIs)
-| Capability | Level | Evidence |
-|---|---|---|
-| PE32+ parse (headers/sections/dirs/imports/exports/reloc/TLS) | 7 | tests; cross-checked vs `dumpbin`; parsed the 150 MB Fortnite EXE |
-| ZIP64 inventory + extraction safety vetting | 7 | tests; vetted the real 25.5 GB archive (safe) |
-
-## Known limitations
-- No game API is implemented. No loader yet. No game runs.
-- GDK (`QueryApiImpl`) service list not yet enumerated.
-- Divergence of Xbox `api-ms-win-*` from desktop not yet validated per symbol.
+No PS3 game code has been executed (the disc's `EBOOT.BIN` is filler). The PPE interpreter has executed only the small test ELF. No frame has been rendered.
