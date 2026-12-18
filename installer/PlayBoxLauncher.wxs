@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <!-- PlayBox Launcher per-user MSI. The WixUI_InstallDir dialog set adds a
+       "Destination Folder" page so the user can choose the install folder. -->
+  <Package Name="PlayBox Launcher"
+           Manufacturer="PlayBox"
+           Version="$(var.Version)"
+           UpgradeCode="c6ec0c0c-edab-4b3e-bfcf-fc9b55b8e592"
+           Scope="perUser"
+           Compressed="yes">
+    <SummaryInformation Description="PlayBox Launcher installer" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.NoticeRtf)" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="PlayBox" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="PlayBox" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="LauncherFiles" Directory="INSTALLFOLDER">
+      <Component Id="LauncherExe" Guid="6c4473c2-6ef8-4105-9186-ba28b2aae854">
+        <File Id="LauncherExe" Source="$(var.LauncherExe)" KeyPath="yes">
+          <Shortcut Id="LauncherStartMenuShortcut"
+                    Directory="ApplicationProgramsFolder"
+                    Name="PlayBox Launcher"
+                    Description="Choose a PS3 game folder and launch PlayBox"
+                    WorkingDirectory="INSTALLFOLDER" />
+        </File>
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="StartMenuFolder" Directory="ApplicationProgramsFolder">
+      <Component Id="StartMenuFolderComponent" Guid="16fb2749-cd89-4698-9911-9f023588e444">
+        <RemoveFolder Id="RemoveApplicationProgramsFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\PlayBox\Launcher" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="Main" Title="PlayBox Launcher" Level="1">
+      <ComponentGroupRef Id="LauncherFiles" />
+      <ComponentGroupRef Id="StartMenuFolder" />
+    </Feature>
+
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+  </Package>
+</Wix>

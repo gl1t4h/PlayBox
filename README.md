@@ -19,6 +19,7 @@ The PS3 port is at the start of the work. What exists now:
 | PS3 SELF wrapper parser (plaintext headers only, no decryption) | implemented, unit-tested (synthetic fixture) |
 | Boot preflight (`ps3-boot`) | implemented; fails loudly on the test disc |
 | Cell PPE interpreter (big-endian PPC64, integer/FP subset) | implemented, unit-tested, runs the small test ELF |
+| Windows launcher (`playbox-launcher`, MSI installer) | implemented, unit-tested; headless flows run on the GTA IV ISO; GUI built |
 | Cell SPU emulation | not started |
 | RSX GPU backend | not started |
 | PRX/NID system-library layer | not started |
@@ -58,12 +59,58 @@ It stops after 200 instructions at PC `0x10034` with `r3 = 0x37` (55) and
 instructions, system calls (`sc`), traps, unmapped memory and privileged
 instructions fail loudly with the PC and instruction word.
 
+## Launcher (Windows)
+
+`playbox-launcher` is the Windows launcher for TomBox. Download the MSI
+installer from the GitHub releases page
+(<https://github.com/gl1t4h/PlayBox/releases>). It installs for the current
+user (no administrator rights), and its "Destination Folder" page lets you
+choose the install folder.
+
+1. Press **Browse...** or type the folder that holds your PS3 ISO image, then
+   press **Use Folder**. The launcher saves the folder and lists its `.iso`
+   files.
+2. Choose the ISO in **Game ISO**.
+3. Choose when shaders compile:
+   - **Compile Shaders Now** runs the shader compilation step before launch.
+   - **Compile shaders on launch** makes **Launch Game** run the shader step
+     right before the launch attempt.
+4. Press **Launch Game**. The launcher runs the PS3 boot preflight and shows
+   every step in the log.
+
+**Current limits (fail loud).** Game execution is not implemented yet, so
+**Launch Game** runs the real boot preflight and reports the blockers instead
+of starting a game. Shader precompilation is not implemented yet (there is no
+RSX shader parser or translator), so **Compile Shaders Now** and the on-launch
+shader step stop with an explicit error; with "Compile shaders on launch"
+ticked, the launch stops after the shader error. On the GTA IV test disc the
+preflight reports 2 blockers (filler `EBOOT.BIN` and 38 filler `.rpf`
+packages).
+
+Settings are saved to `%APPDATA%\PlayBox\launcher.conf`. Headless modes:
+
+```
+playbox-launcher --scan <folder>
+playbox-launcher --compile-shaders <iso>
+playbox-launcher --launch <iso> [--compile-shaders-on-launch]
+```
+
 ## Build
 
 ```
 cargo build --release -p tombox-ps3
 cargo test --release -p tombox-ps3
+cargo test --release -p tombox-launcher
 ```
+
+To build the Windows MSI installer (needs WiX Toolset v6 and its UI extension,
+`wix extension add -g WixToolset.UI.wixext/6.0.2`):
+
+```
+./tools/build-launcher-msi.sh
+```
+
+The MSI is written to `target/msi/PlayBoxLauncher-0.1.0-x64.msi`.
 
 ## Usage
 
@@ -87,7 +134,8 @@ ps3-boot "GTAIV/Grand Theft Auto IV (USA) (En,Fr,De,Es,It).iso"
 ## Repository layout
 
 ```
-crates/tombox-ps3       PS3 port foundation (disc, SFO, ELF, SELF, PPE interpreter, boot preflight)
+crates/tombox-ps3       PS3 port foundation (disc, SFO, ELF, SELF, PPE interpreter, boot preflight, shader hook)
+crates/tombox-launcher  Windows launcher (game folder, ISO list, shader step, launch, CLI modes)
 crates/tombox-pe        Xbox-era PE32+ parser (legacy, not used by the PS3 port)
 crates/tombox-cli       Xbox-era pe-inspect (legacy)
 crates/tombox-archive   ZIP64 inspector (legacy)
@@ -99,7 +147,8 @@ crates/compat/*         Xbox compatibility DLLs (legacy)
 analysis/               Xbox-era fixtures and inspection output (legacy)
 docs/                   PS3 port documents
 docs/xbox/              archived Xbox progress record and documents
-tools/                  Xbox-era development scripts (legacy)
+installer/              WiX v6 MSI definition for the launcher
+tools/                  Xbox-era development scripts (legacy) and build-launcher-msi.sh
 ue/                     Xbox-era Unreal level import plugin (legacy)
 ```
 

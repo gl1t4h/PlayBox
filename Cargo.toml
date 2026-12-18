@@ -11,6 +11,7 @@ members = [
     "crates/tombox-disasm",
     "crates/tombox-xshader",
     "crates/tombox-ps3",
+    "crates/tombox-launcher",
     "crates/compat/compat-common",
     "crates/compat/xmem",
     "crates/compat/d3d12_xs",
@@ -25,3 +26,8 @@ members = [
 opt-level = 3
 debug = true
 overflow-checks = true   # keep integer-overflow checks even in release for parser safety
+
+# The launcher is distributed as an MSI; do not ship debug info in it.
+[profile.release.package.tombox-launcher]
+debug = false
+strip = "symbols"

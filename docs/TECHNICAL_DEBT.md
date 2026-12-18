@@ -10,6 +10,9 @@ Honest ledger for the PS3 port. Updated continuously.
   process): not started.
 - **PRX / NID system-library layer**: not started.
 - **RSX GPU backend** and shader translation: not started.
+- **RSX shader precompilation**: `tombox_ps3::shaders::precompile` fails
+  loudly because there is no RSX shader parser, translator or shader cache
+  writer, so the launcher's shader step cannot compile anything yet.
 - **SELF payload decryption / decompression**: out of scope for decryption;
   zlib decompression of plaintext compressed segments is not implemented.
 - **RAGE RPF2/RPF3 package parsing**: not started. The test disc's `.rpf`
@@ -124,6 +127,29 @@ Honest ledger for the PS3 port. Updated continuously.
 - The "execution backend" step always fails until SPU emulation, an LV2/PRX
   system layer and an RSX GPU backend exist; the PPE interpreter alone cannot
   run a PS3 title.
+
+### Launcher (`tombox-launcher`)
+
+- `playbox-launcher` saves the game folder, selected ISO and the
+  "compile shaders on launch" flag in `%APPDATA%\PlayBox\launcher.conf`.
+  Folder scanning reads only direct-child `.iso` files, not subfolders.
+- "Compile Shaders Now" and "compile shaders on launch" call
+  `tombox_ps3::shaders::precompile`, which validates that the disc opens and
+  then fails loudly: no RSX shader parser, translator or cache writer exists
+  yet. With "compile shaders on launch" on, a failed shader step stops the
+  launch.
+- "Launch Game" runs `tombox_ps3::boot::preflight` and shows its steps and
+  blockers. There is no game execution backend yet, so it never starts a
+  game. The headless `--launch` command reports the same outcome and exits
+  non-zero.
+- The GUI (eframe/egui with glow, rfd folder dialog) is built and
+  startup-tested only; no automated test clicks its controls. The core logic
+  and headless modes have unit tests.
+- The MSI (`installer/PlayBoxLauncher.wxs`) is per-user (no admin rights),
+  x64, installs under `%LOCALAPPDATA%\PlayBox` by default with a
+  `WixUI_InstallDir` page to choose another folder, and adds a Start menu
+  shortcut. It is not code-signed, so Windows SmartScreen may warn on
+  download.
 
 ## Test disc caveat
 

@@ -1,0 +1,139 @@
+#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
+
+mod ui;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use tombox_launcher::{
+    compile_shaders, default_shader_cache_dir, launch_game, scan_isos, APP_NAME, APP_VERSION,
+};
+
+const USAGE: &str = "\
+PlayBox Launcher {version}
+
+Usage:
+  playbox-launcher                      Open the launcher window
+  playbox-launcher --scan <folder>      List ISO files in a folder
+  playbox-launcher --compile-shaders <iso>
+                                        Compile shaders ahead of launch
+  playbox-launcher --launch <iso> [--compile-shaders-on-launch]
+                                        Compile shaders (optional) and launch
+  playbox-launcher --version
+  playbox-launcher --help
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        return run_gui();
+    }
+    match args[0].as_str() {
+        "--help" | "-h" => {
+            print!("{}", USAGE.replace("{version}", APP_VERSION));
+            ExitCode::SUCCESS
+        }
+        "--version" | "-V" => {
+            println!("{APP_NAME} {APP_VERSION}");
+            ExitCode::SUCCESS
+        }
+        "--scan" => match args.get(1) {
+            Some(dir) => match scan_isos(&PathBuf::from(dir)) {
+                Ok(isos) => {
+                    for iso in &isos {
+                        println!("{}", iso.display());
+                    }
+                    if isos.is_empty() {
+                        eprintln!("no .iso files in {dir}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("cannot read folder {dir}: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+            None => usage_error("--scan needs a folder"),
+        },
+        "--compile-shaders" => match args.get(1) {
+            Some(iso) => {
+                let mut log = Vec::new();
+                let ok = compile_shaders(
+                    &PathBuf::from(iso),
+                    &default_shader_cache_dir(),
+                    &mut log,
+                );
+                print_log(&log);
+                if ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            None => usage_error("--compile-shaders needs an ISO file"),
+        },
+        "--launch" => {
+            let Some(iso) = args.get(1) else {
+                return usage_error("--launch needs an ISO file");
+            };
+            let mut compile = false;
+            for arg in &args[2..] {
+                match arg.as_str() {
+                    "--compile-shaders-on-launch" => compile = true,
+                    other => return usage_error(&format!("unknown option: {other}")),
+                }
+            }
+            let mut log = Vec::new();
+            let outcome = launch_game(
+                &PathBuf::from(iso),
+                compile,
+                &default_shader_cache_dir(),
+                &mut log,
+            );
+            print_log(&log);
+            println!("Launch outcome: {outcome:?}");
+            if outcome == tombox_launcher::LaunchOutcome::ExecutionUnavailable {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        other => usage_error(&format!("unknown argument: {other}")),
+    }
+}
+
+fn usage_error(message: &str) -> ExitCode {
+    eprintln!("{message}");
+    eprint!("{}", USAGE.replace("{version}", APP_VERSION));
+    ExitCode::from(2)
+}
+
+fn print_log(log: &[String]) {
+    for line in log {
+        println!("{line}");
+    }
+}
+
+fn run_gui() -> ExitCode {
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([760.0, 640.0])
+            .with_min_inner_size([620.0, 500.0]),
+        centered: true,
+        ..Default::default()
+    };
+    match eframe::run_native(
+        APP_NAME,
+        options,
+        Box::new(|_cc| Ok(Box::new(ui::LauncherApp::new()))),
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let _ = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title(APP_NAME)
+                .set_description(format!("{APP_NAME} could not start: {err}"))
+                .show();
+            ExitCode::FAILURE
+        }
+    }
+}

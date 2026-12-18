@@ -15,6 +15,8 @@
 //! * [`ppc`] — Cell PPE interpreter (64-bit big-endian PowerPC) for plain
 //!   ELF64 PPC64 code. Unsupported instructions and missing system layers fail
 //!   loudly.
+//! * [`shaders`] — RSX shader precompilation entry point. Fails loudly until
+//!   an RSX shader translator exists.
 //!
 //! Every parser is bounds-checked and zero-dependency.
 
@@ -23,6 +25,7 @@ pub mod disc;
 pub mod elf;
 pub mod ppc;
 pub mod self_file;
+pub mod shaders;
 pub mod sfo;
 
 pub use disc::{DiscImage, Entry, Extent, FileInfo, FsKind};

@@ -160,6 +160,34 @@ round-to-nearest-even and fails loudly for other modes; `lmw`/`stmw` and
 invalid forms fail loudly. `ET_DYN`/PRX loading is rejected. The test ELF is
 hand-built and is not real PS3 game code.
 
-**Tests.** 51 unit tests and 4 integration tests; `ps3-run` on
+**Tests.** 53 unit tests and 4 integration tests; `ps3-run` on
 `tests/fixtures/ppc64-sum.elf` produces `r3 = 55`, `r7 = 7`, and stores both
 values in memory.
+
+---
+
+## PS3-ADR-006 — Launcher: eframe GUI, fail-loud shader step, per-user MSI with folder page
+
+**Date:** 2026-12-18
+
+**Problem.** Users need a simple Windows launcher that keeps a game folder,
+finds the ISO, offers shader compilation before launch or right before launch,
+and ships as an MSI where the install folder can be chosen. The PS3 port has
+no game execution backend and no RSX shader compiler yet.
+
+**Decision.** Add `crates/tombox-launcher` (eframe/egui with glow, rfd folder
+dialog) over the existing `tombox-ps3` library. The launcher saves
+`%APPDATA%\PlayBox\launcher.conf`, scans the chosen folder for `.iso` files,
+calls `tombox_ps3::shaders::precompile` for both shader modes, and calls
+`tombox_ps3::boot::preflight` on launch. `precompile` fails loudly until an
+RSX shader translator exists; launch never claims to start a game and reports
+the real preflight blockers. Ship a per-user x64 MSI built with WiX v6
+(`WixUI_InstallDir`) so the user can pick the install folder without admin
+rights; `tools/build-launcher-msi.sh` builds it.
+
+**Rejected.** A CLI-only launcher (worse Windows user experience); a launcher
+that reports "launched" without an execution backend (fake progress);
+per-machine MSI (needs elevation; per-user still allows any writable folder).
+
+**Risks.** No shader compilation or game execution yet; the MSI is unsigned;
+the GUI controls have no automated interaction test.

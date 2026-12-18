@@ -41,8 +41,17 @@ PS3 port.
 
 - `crates/tombox-ps3`: disc reader (UDF 2.50 + ISO9660), PARAM.SFO, ELF64 PPC64,
   SELF plaintext wrapper, Cell PPE interpreter (`ppc.rs`), fail-loud boot
-  preflight. 51 unit tests and 4 integration tests pass.
+  preflight, RSX shader precompilation hook (`shaders.rs`, fails loudly).
+  53 unit tests and 4 integration tests pass.
 - `ps3-inspect`, `ps3-boot` and `ps3-run` binaries.
+- `crates/tombox-launcher`: Windows launcher (`playbox-launcher.exe`, eframe
+  GUI + headless flags) with a saved game folder, `.iso` list, "Compile
+  Shaders Now", "Compile shaders on launch" and "Launch Game". Launch calls
+  `tombox_ps3::boot::preflight`; shader compilation calls
+  `tombox_ps3::shaders::precompile`. Both fail loudly while the execution
+  backend and RSX shader translator are missing. 5 unit tests. Packaged as a
+  per-user MSI with a user-selectable install folder
+  (`installer/PlayBoxLauncher.wxs`, `tools/build-launcher-msi.sh`).
 - Cell PPE interpreter: integer, branch, integer load/store and basic
   floating-point subset for plain ELF64 PPC64 `ET_EXEC`. Runs the 17-instruction
   test ELF `crates/tombox-ps3/tests/fixtures/ppc64-sum.elf` (sum 1..10 = 55,

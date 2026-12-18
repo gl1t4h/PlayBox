@@ -21,6 +21,9 @@ compiles, unit-tested, integration-tested, verified against the target.
 | cellOS PRX HLE libraries | not started | documented | |
 | RSX GPU backend | not started | documented | |
 | RSX shader translation | not started | documented | |
+| RSX shader precompilation (`tombox_ps3::shaders`) | fails loudly | — | no shader parser, translator or cache writer; validates the disc, then reports the missing feature |
+| Windows launcher (`tombox-launcher`) | implemented, unit-tested; headless flows run on the GTA IV ISO; GUI built and startup-tested | observed | saved game folder, `.iso` list, compile-now and compile-on-launch steps; launch runs the boot preflight |
+| MSI installer (WiX v6, per-user x64) | built; silent install to a chosen directory and uninstall tested | observed | `WixUI_InstallDir` page lets the user choose the install folder; Start menu shortcut; unsigned |
 | Audio | not started | | |
 | Input | not started | | |
 | Save data / storage | not started | | |
@@ -35,5 +38,9 @@ compiles, unit-tested, integration-tested, verified against the target.
 | `PS3_GAME/USRDIR/EBOOT.BIN` | **not a SELF or ELF** — high-entropy filler (7.9998 bits/byte) |
 | 38 `.rpf` packages (3 top-level, 35 under `ps3/audio/sfx/`) | **no RPF header** — high-entropy filler (~7.997 bits/byte) |
 | Boot preflight | **cannot boot** — 2 blockers (EBOOT.BIN, RAGE packages); execution backend not reached |
+| Launcher `--scan` on the ISO folder | lists the GTA IV ISO, exit 0 |
+| Launcher `--compile-shaders` | fails loudly: RSX shader translation is not implemented, exit 1 |
+| Launcher `--launch` | runs preflight, reports 2 blockers, exit 1 (game not started) |
+| Launcher `--launch --compile-shaders-on-launch` | stops after the shader error, preflight not reached, exit 1 |
 
 No PS3 game code has been executed (the disc's `EBOOT.BIN` is filler). The PPE interpreter has executed only the small test ELF. No frame has been rendered.

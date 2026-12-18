@@ -1,0 +1,309 @@
+//! egui front end for the PlayBox Launcher.
+
+use eframe::egui;
+use std::path::PathBuf;
+use tombox_launcher::{
+    compile_shaders, default_config_path, default_shader_cache_dir, launch_game, scan_isos, Config,
+    LaunchOutcome, APP_NAME, APP_VERSION,
+};
+
+pub struct LauncherApp {
+    config_path: PathBuf,
+    cache_dir: PathBuf,
+    config: Config,
+    dir_input: String,
+    isos: Vec<PathBuf>,
+    log: Vec<String>,
+    status: String,
+}
+
+impl LauncherApp {
+    pub fn new() -> Self {
+        let config_path = default_config_path();
+        let config = Config::load(&config_path);
+        let dir_input = config
+            .iso_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let mut app = Self {
+            config_path,
+            cache_dir: default_shader_cache_dir(),
+            config,
+            dir_input,
+            isos: Vec::new(),
+            log: Vec::new(),
+            status: "Ready".to_string(),
+        };
+        app.log_line(format!(
+            "{APP_NAME} {APP_VERSION}: game execution and RSX shader translation are not implemented yet; launch reports the real boot preflight result."
+        ));
+        if app.config.iso_dir.is_some() {
+            app.apply_folder(false);
+        }
+        app
+    }
+
+    fn log_line(&mut self, line: impl Into<String>) {
+        self.log.push(line.into());
+    }
+
+    fn extend_log(&mut self, lines: Vec<String>) {
+        self.log.extend(lines);
+    }
+
+    fn save_config(&mut self) -> std::io::Result<()> {
+        self.config.save(&self.config_path)
+    }
+
+    fn apply_folder(&mut self, announce: bool) {
+        let dir = PathBuf::from(self.dir_input.trim());
+        if self.dir_input.trim().is_empty() || !dir.is_dir() {
+            self.log_line(format!("Folder not found: {}", dir.display()));
+            self.status = "Folder not found".to_string();
+            return;
+        }
+        match scan_isos(&dir) {
+            Ok(isos) => {
+                self.isos = isos;
+                self.config.iso_dir = Some(dir.clone());
+                let keep = self
+                    .config
+                    .selected_iso
+                    .as_ref()
+                    .is_some_and(|prev| self.isos.iter().any(|p| p == prev));
+                if !keep {
+                    self.config.selected_iso = self.isos.first().cloned();
+                }
+                if let Err(err) = self.save_config() {
+                    self.log_line(format!(
+                        "Cannot save settings to {}: {err}",
+                        self.config_path.display()
+                    ));
+                }
+                if announce {
+                    self.log_line(format!(
+                        "Game folder: {} ({} ISO file(s))",
+                        dir.display(),
+                        self.isos.len()
+                    ));
+                }
+                if self.isos.is_empty() {
+                    self.log_line(format!(
+                        "No .iso files in {}. Put your PS3 disc image there, then press Use Folder.",
+                        dir.display()
+                    ));
+                    self.status = "No ISO files in folder".to_string();
+                } else {
+                    self.status = format!("{} ISO file(s) in folder", self.isos.len());
+                }
+            }
+            Err(err) => {
+                self.log_line(format!("Cannot read folder {}: {err}", dir.display()));
+                self.status = "Cannot read folder".to_string();
+            }
+        }
+    }
+
+    fn browse_folder(&mut self) {
+        let start = self
+            .config
+            .iso_dir
+            .clone()
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                let typed = PathBuf::from(self.dir_input.trim());
+                typed.is_dir().then_some(typed)
+            });
+        let mut dialog =
+            rfd::FileDialog::new().set_title("Choose the folder that contains your PS3 ISO files");
+        if let Some(dir) = start {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(picked) = dialog.pick_folder() {
+            self.dir_input = picked.display().to_string();
+            self.apply_folder(true);
+        }
+    }
+
+    fn select_iso(&mut self, iso: PathBuf) {
+        self.log_line(format!("Selected ISO: {}", iso.display()));
+        self.config.selected_iso = Some(iso);
+        if let Err(err) = self.save_config() {
+            self.log_line(format!(
+                "Cannot save settings to {}: {err}",
+                self.config_path.display()
+            ));
+        }
+        self.status = "ISO selected".to_string();
+    }
+
+    fn compile_now(&mut self) {
+        let Some(iso) = self.config.selected_iso.clone() else {
+            self.log_line("Select an ISO file before compiling shaders.");
+            self.status = "No ISO selected".to_string();
+            return;
+        };
+        let mut lines = Vec::new();
+        let ok = compile_shaders(&iso, &self.cache_dir, &mut lines);
+        self.extend_log(lines);
+        self.status = if ok {
+            "Shaders compiled".to_string()
+        } else {
+            "Shader compilation failed (see log)".to_string()
+        };
+    }
+
+    fn launch_now(&mut self) {
+        let Some(iso) = self.config.selected_iso.clone() else {
+            self.log_line("Select an ISO file before launching.");
+            self.status = "No ISO selected".to_string();
+            return;
+        };
+        self.log_line(format!("Launch requested: {}", iso.display()));
+        let mut lines = Vec::new();
+        let outcome = launch_game(
+            &iso,
+            self.config.compile_shaders_on_launch,
+            &self.cache_dir,
+            &mut lines,
+        );
+        self.extend_log(lines);
+        self.status = match outcome {
+            LaunchOutcome::InvalidIso => "Cannot launch: ISO file not found".to_string(),
+            LaunchOutcome::ShaderCompileFailed => {
+                "Cannot launch: shader compilation failed".to_string()
+            }
+            LaunchOutcome::PreflightBlocked(n) => {
+                format!("Cannot launch: {n} blocker(s) (see log)")
+            }
+            LaunchOutcome::ExecutionUnavailable => {
+                "Cannot launch: no execution backend in this build".to_string()
+            }
+        };
+    }
+}
+
+impl eframe::App for LauncherApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let _ = egui::CentralPanel::default().show(ui, |ui| {
+            ui.heading(APP_NAME);
+            ui.label(
+                "Choose the folder that contains your PS3 ISO file, pick an ISO, then launch. You can compile shaders now or right before launch.",
+            );
+            ui.add_space(8.0);
+
+            ui.group(|ui| {
+                ui.label(egui::RichText::new("Game folder").strong());
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.dir_input)
+                            .desired_width(400.0)
+                            .hint_text("Folder with your .iso files"),
+                    );
+                    if ui.button("Browse...").clicked() {
+                        self.browse_folder();
+                    }
+                    if ui.button("Use Folder").clicked() {
+                        self.apply_folder(true);
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.group(|ui| {
+                ui.label(egui::RichText::new("Game ISO").strong());
+                let selected_name = self
+                    .config
+                    .selected_iso
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "(no ISO selected)".to_string());
+                let isos = self.isos.clone();
+                let mut chosen: Option<PathBuf> = None;
+                egui::ComboBox::from_id_salt("iso_select")
+                    .selected_text(selected_name)
+                    .width(400.0)
+                    .show_ui(ui, |ui| {
+                        for iso in &isos {
+                            let name = iso
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| iso.display().to_string());
+                            let selected = self.config.selected_iso.as_ref() == Some(iso);
+                            if ui.selectable_label(selected, name).clicked() {
+                                chosen = Some(iso.clone());
+                            }
+                        }
+                    });
+                if let Some(iso) = chosen {
+                    self.select_iso(iso);
+                }
+                if self.isos.is_empty() {
+                    ui.label("No ISO files found yet. Add the folder that holds your ISO.");
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.group(|ui| {
+                ui.label(egui::RichText::new("Shaders").strong());
+                if ui.button("Compile Shaders Now").clicked() {
+                    self.compile_now();
+                }
+                let mut on_launch = self.config.compile_shaders_on_launch;
+                if ui
+                    .checkbox(
+                        &mut on_launch,
+                        "Compile shaders on launch (right before the game starts)",
+                    )
+                    .changed()
+                {
+                    self.config.compile_shaders_on_launch = on_launch;
+                    if let Err(err) = self.save_config() {
+                        self.log_line(format!(
+                            "Cannot save settings to {}: {err}",
+                            self.config_path.display()
+                        ));
+                    }
+                    self.status = if on_launch {
+                        "Shaders will compile right before launch".to_string()
+                    } else {
+                        "Shaders will not compile on launch".to_string()
+                    };
+                }
+                ui.label(
+                    "Compile Shaders Now runs the shader step ahead of time. With the checkbox on, Launch runs the shader step first.",
+                );
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Launch Game").clicked() {
+                    self.launch_now();
+                }
+                if ui.button("Clear Log").clicked() {
+                    self.log.clear();
+                }
+                ui.label(format!("Status: {}", self.status));
+            });
+
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Log").strong());
+            let _ = egui::ScrollArea::vertical()
+                .max_height(190.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for line in &self.log {
+                        let _ = ui.monospace(line);
+                    }
+                });
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(format!("Settings: {}", self.config_path.display()))
+                    .small()
+                    .weak(),
+            );
+        });
+    }
+}

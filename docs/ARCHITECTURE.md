@@ -129,6 +129,20 @@ The preflight never claims a game can run when a required layer is missing.
 
 Window, input, audio, storage and timing behind host-agnostic interfaces.
 
+### 8. Windows launcher — implemented
+
+`crates/tombox-launcher` builds `playbox-launcher.exe`:
+
+- saves a game folder and selected ISO in `%APPDATA%\PlayBox\launcher.conf`
+  and scans the folder for direct-child `.iso` files;
+- calls `tombox_ps3::shaders::precompile` for "Compile Shaders Now" and for
+  the "compile shaders on launch" option; that entry point validates the disc
+  and fails loudly until an RSX shader translator exists;
+- calls `tombox_ps3::boot::preflight` on launch and shows its real steps and
+  blockers; it does not start a game because no execution backend exists;
+- is packaged as a per-user x64 MSI (WiX v6, `WixUI_InstallDir`, so the user
+  can choose the install folder) by `tools/build-launcher-msi.sh`.
+
 ## Design rules
 
 1. **Fail loud.** Unsupported relocations, imports, partition maps, encryption

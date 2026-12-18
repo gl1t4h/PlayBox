@@ -240,3 +240,74 @@ with shared helpers; no behavior change.
 
 - Same as before: no real PS3 executable, alignment exceptions not modelled,
   and `ppc.rs` is still one large module.
+
+---
+
+## 2026-12-18 — PlayBox Launcher, shader step hook, MSI release
+
+Added the Windows launcher, the shader precompilation entry point and the MSI
+installer, then published release `v0.1.0` on
+<https://github.com/gl1t4h/PlayBox/releases/tag/v0.1.0>.
+
+### Added
+
+- `crates/tombox-ps3/src/shaders.rs`: `precompile(iso, cache_dir)` opens the
+  disc and fails loudly: RSX shader translation is not implemented (no
+  parser, translator or cache writer). 2 unit tests.
+- `crates/tombox-launcher`: `playbox-launcher` GUI (eframe 0.38 with glow,
+  rfd 0.18 folder dialog) and core library:
+  - saves the game folder, selected ISO and "compile shaders on launch" flag
+    in `%APPDATA%\PlayBox\launcher.conf`;
+  - scans the folder for direct-child `.iso` files;
+  - "Compile Shaders Now" (before launch) and "Compile shaders on launch"
+    (runs the shader step right before the launch attempt);
+  - "Launch Game" runs `tombox_ps3::boot::preflight` and shows the real steps
+    and blockers; no false "game started" state;
+  - headless flags `--scan`, `--compile-shaders`, `--launch
+    [--compile-shaders-on-launch]`, `--version`, `--help`;
+  - 5 unit tests.
+- `installer/PlayBoxLauncher.wxs` + `installer/notice.rtf`: per-user x64 MSI
+  (WiX v6 + `WixToolset.UI.wixext` 6.0.2) using `WixUI_InstallDir`, so the
+  installer has a Destination Folder page and a Start menu shortcut.
+- `tools/build-launcher-msi.sh`: builds the release exe and the MSI into
+  `target/msi/`.
+- Workspace `Cargo.toml`: added `crates/tombox-launcher`; stripped debug info
+  for the launcher release binary (`debug = false`, `strip = "symbols"`).
+
+### Commands and results
+
+- `cargo check -p tombox-launcher` → passes, no warnings.
+- `cargo test -p tombox-launcher -p tombox-ps3` → tombox-launcher 5 passed;
+  tombox-ps3 53 unit + 4 integration passed.
+- Headless launcher on the GTA IV ISO:
+  - `--scan GTAIV` → lists the ISO, exit 0.
+  - `--compile-shaders <iso>` → `Shader compilation failed: unsupported: RSX
+    shader translation is not implemented...`, exit 1.
+  - `--launch <iso>` → prints the preflight (`[ok]` disc/SFB/SFO, `[FAIL]`
+    38 RAGE packages, `[FAIL]` EBOOT.BIN, `[skip]` execution backend), outcome
+    `PreflightBlocked(2)`, exit 1.
+  - `--launch <iso> --compile-shaders-on-launch` → shader error, `Launch
+    stopped`, outcome `ShaderCompileFailed`, exit 1.
+  - `--launch <missing>` → `InvalidIso`, exit 1.
+- `./tools/build-launcher-msi.sh` →
+  `target/msi/PlayBoxLauncher-0.1.0-x64.msi` (4,509,696 bytes; exe
+  13,096,448 bytes).
+- MSI silent install to a chosen directory
+  (`INSTALLFOLDER=C:\Users\shyew\AppData\Local\Temp\pb\PlayBoxInstallTest`)
+  → exit 0; `playbox-launcher.exe` installed there; Start menu shortcut
+  `PlayBox\PlayBox Launcher.lnk` and `HKCU\Software\PlayBox\Launcher` created;
+  ARP entry `PlayBox Launcher 0.1.0` registered.
+- MSI decompile confirms `InstallDirDlg`/`BrowseDlg` dialogs and
+  `WIXUI_INSTALLDIR=INSTALLFOLDER`.
+- MSI silent uninstall → exit 0; install folder, shortcut, registry key and
+  ARP entry removed.
+- Release GUI startup smoke test → window `PlayBox Launcher` created (winit
+  window class `Window Class`), process stopped cleanly.
+
+### Remaining gaps
+
+- Game execution is not implemented: Launch runs the preflight and reports
+  blockers. Shader precompilation fails loudly until the RSX shader
+  translator exists. The GUI was startup-tested only; no automated test
+  clicks its controls, and I did not view the window layout.
+- The MSI is unsigned.
