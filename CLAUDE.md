@@ -49,7 +49,7 @@ PS3 port.
   Shaders Now", "Compile shaders on launch" and "Launch Game". Launch calls
   `tombox_ps3::boot::preflight`; shader compilation calls
   `tombox_ps3::shaders::precompile`. Both fail loudly while the execution
-  backend and RSX shader translator are missing. 5 unit tests. Packaged as a
+  backend and RSX shader translator are missing. 7 unit tests. Packaged as a
   per-user MSI with a user-selectable install folder
   (`installer/PlayBoxLauncher.wxs`, `tools/build-launcher-msi.sh`).
 - Cell PPE interpreter: integer, branch, integer load/store and basic
