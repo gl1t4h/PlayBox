@@ -265,7 +265,7 @@ installer, then published release `v0.1.0` on
     and blockers; no false "game started" state;
   - headless flags `--scan`, `--compile-shaders`, `--launch
     [--compile-shaders-on-launch]`, `--version`, `--help`;
-  - 5 unit tests.
+  - 7 unit tests.
 - `installer/PlayBoxLauncher.wxs` + `installer/notice.rtf`: per-user x64 MSI
   (WiX v6 + `WixToolset.UI.wixext` 6.0.2) using `WixUI_InstallDir`, so the
   installer has a Destination Folder page and a Start menu shortcut.
@@ -277,7 +277,7 @@ installer, then published release `v0.1.0` on
 ### Commands and results
 
 - `cargo check -p tombox-launcher` → passes, no warnings.
-- `cargo test -p tombox-launcher -p tombox-ps3` → tombox-launcher 5 passed;
+- `cargo test -p tombox-launcher -p tombox-ps3` → tombox-launcher 7 passed;
   tombox-ps3 53 unit + 4 integration passed.
 - Headless launcher on the GTA IV ISO:
   - `--scan GTAIV` → lists the ISO, exit 0.
@@ -291,7 +291,8 @@ installer, then published release `v0.1.0` on
   - `--launch <missing>` → `InvalidIso`, exit 1.
 - `./tools/build-launcher-msi.sh` →
   `target/msi/PlayBoxLauncher-0.1.0-x64.msi` (4,509,696 bytes; exe
-  13,096,448 bytes).
+  13,094,912 bytes; SHA-256
+  `b50d50ff385be779236fa0f118178cb7d099c3880b909460a389ccad0d4fa2cd`).
 - MSI silent install to a chosen directory
   (`INSTALLFOLDER=C:\Users\shyew\AppData\Local\Temp\pb\PlayBoxInstallTest`)
   → exit 0; `playbox-launcher.exe` installed there; Start menu shortcut
@@ -302,12 +303,29 @@ installer, then published release `v0.1.0` on
 - MSI silent uninstall → exit 0; install folder, shortcut, registry key and
   ARP entry removed.
 - Release GUI startup smoke test → window `PlayBox Launcher` created (winit
-  window class `Window Class`), process stopped cleanly.
+  window class `Window Class`), process stopped cleanly. The release window
+  was then viewed: it shows the folder field with Browse/Use Folder, the ISO
+  combo, Compile Shaders Now, the compile-on-launch checkbox, Launch Game,
+  Clear Log, status and the startup notice.
+
+### Audit follow-up
+
+- Launcher `--launch` always exits 1 because no outcome starts a game yet
+  (removed the unused success branch for `ExecutionUnavailable`). `--scan`
+  on an empty folder now exits 1 instead of 0.
+- Folder/ISO selection moved to `apply_folder_to_config` with 2 new unit
+  tests (7 total).
+- GUI folder/ISO changes now log save errors through one helper, and the
+  window shows "Not applied yet: press Use Folder to scan this path." when the
+  typed folder differs from the scanned folder.
+- Rebuilt the MSI and replaced the release asset (new SHA-256
+  `b50d50ff385be779236fa0f118178cb7d099c3880b909460a389ccad0d4fa2cd`);
+  silent install to a chosen directory and uninstall passed again.
 
 ### Remaining gaps
 
 - Game execution is not implemented: Launch runs the preflight and reports
   blockers. Shader precompilation fails loudly until the RSX shader
-  translator exists. The GUI was startup-tested only; no automated test
-  clicks its controls, and I did not view the window layout.
+  translator exists. The GUI window was viewed (layout checked); no automated
+  test clicks its controls, and the installer wizard pages were not clicked.
 - The MSI is unsigned.

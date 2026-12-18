@@ -22,7 +22,7 @@ compiles, unit-tested, integration-tested, verified against the target.
 | RSX GPU backend | not started | documented | |
 | RSX shader translation | not started | documented | |
 | RSX shader precompilation (`tombox_ps3::shaders`) | fails loudly | — | no shader parser, translator or cache writer; validates the disc, then reports the missing feature |
-| Windows launcher (`tombox-launcher`) | implemented, unit-tested; headless flows run on the GTA IV ISO; GUI built and startup-tested | observed | saved game folder, `.iso` list, compile-now and compile-on-launch steps; launch runs the boot preflight |
+| Windows launcher (`tombox-launcher`) | implemented, unit-tested; headless flows run on the GTA IV ISO; GUI window viewed (layout checked), controls not clicked | observed | saved game folder, `.iso` list, compile-now and compile-on-launch steps; launch runs the boot preflight |
 | MSI installer (WiX v6, per-user x64) | built; silent install to a chosen directory and uninstall tested | observed | `WixUI_InstallDir` page lets the user choose the install folder; Start menu shortcut; unsigned |
 | Audio | not started | | |
 | Input | not started | | |

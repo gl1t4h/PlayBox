@@ -3,8 +3,8 @@
 use eframe::egui;
 use std::path::PathBuf;
 use tombox_launcher::{
-    compile_shaders, default_config_path, default_shader_cache_dir, launch_game, scan_isos, Config,
-    LaunchOutcome, APP_NAME, APP_VERSION,
+    apply_folder_to_config, compile_shaders, default_config_path, default_shader_cache_dir,
+    launch_game, scan_isos, Config, LaunchOutcome, APP_NAME, APP_VERSION,
 };
 
 pub struct LauncherApp {
@@ -52,8 +52,22 @@ impl LauncherApp {
         self.log.extend(lines);
     }
 
-    fn save_config(&mut self) -> std::io::Result<()> {
-        self.config.save(&self.config_path)
+    fn persist_config(&mut self) {
+        if let Err(err) = self.config.save(&self.config_path) {
+            self.log_line(format!(
+                "Cannot save settings to {}: {err}",
+                self.config_path.display()
+            ));
+        }
+    }
+
+    fn require_iso(&mut self, action: &str) -> Option<PathBuf> {
+        if let Some(iso) = self.config.selected_iso.clone() {
+            return Some(iso);
+        }
+        self.log_line(format!("Select an ISO file before {action}."));
+        self.status = "No ISO selected".to_string();
+        None
     }
 
     fn apply_folder(&mut self, announce: bool) {
@@ -65,22 +79,9 @@ impl LauncherApp {
         }
         match scan_isos(&dir) {
             Ok(isos) => {
+                apply_folder_to_config(&mut self.config, &dir, &isos);
                 self.isos = isos;
-                self.config.iso_dir = Some(dir.clone());
-                let keep = self
-                    .config
-                    .selected_iso
-                    .as_ref()
-                    .is_some_and(|prev| self.isos.iter().any(|p| p == prev));
-                if !keep {
-                    self.config.selected_iso = self.isos.first().cloned();
-                }
-                if let Err(err) = self.save_config() {
-                    self.log_line(format!(
-                        "Cannot save settings to {}: {err}",
-                        self.config_path.display()
-                    ));
-                }
+                self.persist_config();
                 if announce {
                     self.log_line(format!(
                         "Game folder: {} ({} ISO file(s))",
@@ -129,19 +130,12 @@ impl LauncherApp {
     fn select_iso(&mut self, iso: PathBuf) {
         self.log_line(format!("Selected ISO: {}", iso.display()));
         self.config.selected_iso = Some(iso);
-        if let Err(err) = self.save_config() {
-            self.log_line(format!(
-                "Cannot save settings to {}: {err}",
-                self.config_path.display()
-            ));
-        }
+        self.persist_config();
         self.status = "ISO selected".to_string();
     }
 
     fn compile_now(&mut self) {
-        let Some(iso) = self.config.selected_iso.clone() else {
-            self.log_line("Select an ISO file before compiling shaders.");
-            self.status = "No ISO selected".to_string();
+        let Some(iso) = self.require_iso("compiling shaders") else {
             return;
         };
         let mut lines = Vec::new();
@@ -155,9 +149,7 @@ impl LauncherApp {
     }
 
     fn launch_now(&mut self) {
-        let Some(iso) = self.config.selected_iso.clone() else {
-            self.log_line("Select an ISO file before launching.");
-            self.status = "No ISO selected".to_string();
+        let Some(iso) = self.require_iso("launching") else {
             return;
         };
         self.log_line(format!("Launch requested: {}", iso.display()));
@@ -208,6 +200,15 @@ impl eframe::App for LauncherApp {
                         self.apply_folder(true);
                     }
                 });
+                let typed = PathBuf::from(self.dir_input.trim());
+                let applied = self.config.iso_dir.as_deref() == Some(typed.as_path());
+                if !self.dir_input.trim().is_empty() && !applied {
+                    ui.label(
+                        egui::RichText::new("Not applied yet: press Use Folder to scan this path.")
+                            .small()
+                            .weak(),
+                    );
+                }
             });
 
             ui.add_space(6.0);
@@ -260,12 +261,7 @@ impl eframe::App for LauncherApp {
                     .changed()
                 {
                     self.config.compile_shaders_on_launch = on_launch;
-                    if let Err(err) = self.save_config() {
-                        self.log_line(format!(
-                            "Cannot save settings to {}: {err}",
-                            self.config_path.display()
-                        ));
-                    }
+                    self.persist_config();
                     self.status = if on_launch {
                         "Shaders will compile right before launch".to_string()
                     } else {

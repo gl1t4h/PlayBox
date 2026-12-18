@@ -142,13 +142,16 @@ Honest ledger for the PS3 port. Updated continuously.
   blockers. There is no game execution backend yet, so it never starts a
   game. The headless `--launch` command reports the same outcome and exits
   non-zero.
-- The GUI (eframe/egui with glow, rfd folder dialog) is built and
-  startup-tested only; no automated test clicks its controls. The core logic
-  and headless modes have unit tests.
+- The GUI (eframe/egui with glow, rfd folder dialog) window was viewed: all
+  controls, the status line and the startup notice are visible. No automated
+  test clicks its controls. The core logic and headless modes have unit
+  tests.
 - The MSI (`installer/PlayBoxLauncher.wxs`) is per-user (no admin rights),
   x64, installs under `%LOCALAPPDATA%\PlayBox` by default with a
   `WixUI_InstallDir` page to choose another folder, and adds a Start menu
-  shortcut. It is not code-signed, so Windows SmartScreen may warn on
+  shortcut. The wizard pages were confirmed by decompiling the MSI, and
+  silent install with `INSTALLFOLDER=` was tested; the wizard pages were not
+  clicked. It is not code-signed, so Windows SmartScreen may warn on
   download.
 
 ## Test disc caveat

@@ -116,6 +116,19 @@ pub fn scan_isos(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(isos)
 }
 
+/// Apply a scanned folder to the settings: store `dir` and keep the old ISO
+/// selection only if it is still in `isos`, otherwise select the first ISO.
+pub fn apply_folder_to_config(config: &mut Config, dir: &Path, isos: &[PathBuf]) {
+    config.iso_dir = Some(dir.to_path_buf());
+    let keep = config
+        .selected_iso
+        .as_ref()
+        .is_some_and(|prev| isos.iter().any(|p| p == prev));
+    if !keep {
+        config.selected_iso = isos.first().cloned();
+    }
+}
+
 /// Compile shaders for `iso` now, ahead of any launch. Returns true only if
 /// compilation succeeded. Each result line is appended to `log`.
 pub fn compile_shaders(iso: &Path, cache_dir: &Path, log: &mut Vec<String>) -> bool {
@@ -280,6 +293,38 @@ mod tests {
             "{log:?}"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn apply_folder_keeps_selection_that_is_still_listed() {
+        let dir = PathBuf::from(r"C:\Games\ISOs");
+        let a = dir.join("a.iso");
+        let b = dir.join("b.iso");
+        let mut config = Config {
+            selected_iso: Some(b.clone()),
+            ..Config::default()
+        };
+        apply_folder_to_config(&mut config, &dir, &[a, b.clone()]);
+        assert_eq!(config.iso_dir, Some(dir));
+        assert_eq!(config.selected_iso, Some(b));
+    }
+
+    #[test]
+    fn apply_folder_selects_first_iso_or_none() {
+        let dir = PathBuf::from(r"C:\Games\ISOs");
+        let old = PathBuf::from(r"C:\Games\Old\gone.iso");
+        let a = dir.join("a.iso");
+        let mut config = Config {
+            selected_iso: Some(old),
+            ..Config::default()
+        };
+        apply_folder_to_config(&mut config, &dir, &[a.clone()]);
+        assert_eq!(config.selected_iso, Some(a));
+
+        let empty = dir.join("empty");
+        apply_folder_to_config(&mut config, &empty, &[]);
+        assert_eq!(config.iso_dir, Some(empty));
+        assert_eq!(config.selected_iso, None);
     }
 
     #[test]

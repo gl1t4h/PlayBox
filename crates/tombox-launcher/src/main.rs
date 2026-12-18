@@ -44,8 +44,10 @@ fn main() -> ExitCode {
                     }
                     if isos.is_empty() {
                         eprintln!("no .iso files in {dir}");
+                        ExitCode::FAILURE
+                    } else {
+                        ExitCode::SUCCESS
                     }
-                    ExitCode::SUCCESS
                 }
                 Err(err) => {
                     eprintln!("cannot read folder {dir}: {err}");
@@ -91,11 +93,8 @@ fn main() -> ExitCode {
             );
             print_log(&log);
             println!("Launch outcome: {outcome:?}");
-            if outcome == tombox_launcher::LaunchOutcome::ExecutionUnavailable {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
+            // No outcome starts a game in this build, so every outcome fails.
+            ExitCode::FAILURE
         }
         other => usage_error(&format!("unknown argument: {other}")),
     }
