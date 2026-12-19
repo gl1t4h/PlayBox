@@ -1,9 +1,9 @@
 //! PS3 SELF (Signed ELF) wrapper parser.
 //!
 //! Reads the plaintext SCE header, extended header, embedded ELF header,
-//! program headers and segment-info table. It never decrypts or decompresses
-//! payloads: encrypted or compressed segments are reported as such and the
-//! caller must fail loudly.
+//! program headers and segment-info table. SELF segment decryption and
+//! decompression are not implemented: encrypted or compressed segments are
+//! reported as such and the caller must fail loudly.
 //!
 //! Layout references: psdevwiki "Certified File" and "SELF - SPRX", and
 //! scetool's `sce.h` (`sce_header_t`, `self_header_t`, `section_info_t`).

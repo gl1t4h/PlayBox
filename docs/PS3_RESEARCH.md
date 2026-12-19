@@ -68,7 +68,14 @@ hypothesis to verify.
 - `[OBS]` The test disc's `EBOOT.BIN` does not start with `SCE\0` or `\x7fELF`;
   its first 1 MiB has entropy 7.9998 bits/byte. It lies in the disc's encrypted
   sector range (section 5), so neither a SELF header nor the payload is in the
-  clear on the retail image.
+  clear on the retail image. With the disc key (section 5) the same file
+  starts with `SCE\0`: SELF v2, key revision `0x0001`, header type 1, extended
+  header v3, ELF at `0x90`, PHDR at `0xd0`, segment info at `0x290`, metadata
+  offset `0x410`, header 2432 bytes, data 18,466,440 bytes; ELF64 `ET_EXEC`
+  big-endian PowerPC64 (EM_PPC64), entry `0x10e6e20`, 8 program headers; of the
+  8 segment-info entries 5 have encryption field 1 (segment payloads still
+  encrypted; segment decryption not implemented) and all 8 have compression
+  field 1 (plain), 3 have encryption field 0.
 
 ## 4. PARAM.SFO
 
@@ -126,6 +133,15 @@ hypothesis to verify.
   `0x517cba`), all 38 `.rpf` packages and all `.img`/`.bik` files and is
   encrypted. The image matches the Redump entry for BLUS30127 v01.01 (size,
   file tree).
+- `[OBS]` Disc-sector decryption verified on 2026-12-19: with the public
+  BLUS30127 v01.01 disc key (16 bytes, supplied through `--dkey`, never
+  stored in the image), decrypting 2048-byte sectors with AES-128-CBC, IV = 12
+  zero bytes || big-endian sector number, turns the first bytes of `EBOOT.BIN`
+  into `SCE\0` (SELF v2), `audio.rpf`/`common.rpf`/`ps3.rpf` into `RPF2` and
+  the 35 `ps3/audio/sfx/*.rpf` packages into `RPF3`/valid RAGE archives; all
+  38 packages parse after the nested RAGE TOC step. Decryption applies to the
+  sectors inside the sector-0 encrypted range only; the plaintext metadata
+  sectors stay plaintext.
 
 ## 6. RAGE packages (GTA IV)
 
@@ -138,6 +154,17 @@ hypothesis to verify.
   GTA IV and RPF3 to GTA IV Audio / MCLA; confirm per archive. (GTAMods RPF
   archive; Swage `rpf.md`; ThirteenAG GTAIV.EFLC.FusionFix `rpfloader.ixx`;
   `rage-rpf` `archive.rs`)
+- `[OBS]` On the decrypted retail PS3 disc (2026-12-19): the three top-level
+  packages (`audio.rpf`, `common.rpf`, `ps3.rpf`) are `RPF2` with
+  **little-endian** header/TOC fields (not big-endian), root directory name
+  `/`, header decryption tag `0xffffffff` and `FileDecryptionTag` 0; the 35
+  `ps3/audio/sfx/*.rpf` packages are `RPF3`, also little-endian (hashed
+  names); `audio.rpf` is RPF2, not RPF3. Header examples (after disc decryption): `audio.rpf`
+  `52 50 46 32 00 08 00 00 0c 00 00 00 00 00 00 00 ff ff ff ff 00 00 00 00`
+  (TOC size 2048, 12 entries, tag `0xffffffff`, file tag 0); `common.rpf` TOC
+  0x4800, 477 entries; `ps3.rpf` TOC 0x7000, 988 entries. Directory entries'
+  count words decode with the low 30 bits on these archives (no count above
+  `0x0FFFFFFF` occurs, so the 28-bit variant is not ruled out).
 - `[PUB]` The table of contents starts at `0x800`: `entry_count` entries of
   16 bytes, then (RPF2 only) a NUL-terminated name table. Entry words: name
   offset (RPF2) or 32-bit name hash (RPF3); size (binary), on-disk size
@@ -148,17 +175,27 @@ hypothesis to verify.
   each directory lists contiguous child entries. RPF3 is the same layout with
   hashed names. Fields use the archive's byte order: big-endian on the PS3,
   little-endian on the PC; the PS3 order is an inference from the Cell PPE
-  being big-endian. (Swage `rpf.md`; ThirteenAG GTAIV.EFLC.FusionFix
-  `rpfloader.ixx`; `rage-rpf` `archive.rs`)
+  being big-endian, but retail GTA IV PS3 archives are observed to be
+  little-endian (next bullets), so the parser detects the order from the
+  header fields instead of assuming one. (Swage `rpf.md`; ThirteenAG
+  GTAIV.EFLC.FusionFix `rpfloader.ixx`; `rage-rpf` `archive.rs`)
 - `[OBS]` On the test disc, all 38 `.rpf` files (3 top-level plus 35 under
-  `ps3/audio/sfx/`) start in the encrypted sector range; they do not start
-  with `RPF` + digit and their first 64 KiB have entropy 7.9966 to 7.9977
-  bits/byte. They are not plaintext RPF archives, so RPF parsing cannot be
-  validated on this disc; `rpf.rs` is covered by synthetic RPF2/RPF3 archives
-  only.
-- `[PUB]` PS3 GTA IV RPF archives are encrypted by RAGE on top of the disc
-  layer; community tools decrypt them with a key taken from the decrypted game
-  executable (OpenIV/SparkIV on PC; the PS3 key differs).
+  `ps3/audio/sfx/`) start in the encrypted sector range; without a disc key
+  they do not start with `RPF` + digit and their first 64 KiB have entropy
+  7.9966 to 7.9977 bits/byte. After disc-sector decryption all 38 have an
+  `RPF` + digit magic; with the TOC decrypted (next bullet) all 38 parse:
+  `common.rpf` 477 entries / 461 files (333 compressed), `ps3.rpf` 988 / 864
+  (174 compressed, 685 RAGE resources), `audio.rpf` 12 / 10. Compressed
+  entries are raw DEFLATE (no zlib header in the entries checked), and
+  inflated `ps3.rpf:data/gta4ps3.png` (9415 bytes) equals the disc's plaintext
+  `PS3_GAME/ICON0.PNG` byte for byte (extraction check 2026-12-19).
+- `[OBS]` Observed RAGE TOC cipher on this disc: with header tag `0xffffffff`,
+  the TOC bytes at `0x800` are split into 16-byte blocks, each decrypted by
+  16 chained AES-256-ECB operations with the public GTA IV RAGE key
+  (`1AB56FED...07565D`); the plaintext TOC of all 38 packages parses
+  (little-endian names table for RPF2 starting `"/\0stream.ini\0..."`; RPF3
+  hashed names). The tables of contents are RAGE-encrypted, file payloads are
+  not (`FileDecryptionTag` 0 in the sampled archives).
 
 ## 7. LV2 syscalls
 

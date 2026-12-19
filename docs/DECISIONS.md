@@ -97,9 +97,13 @@ partition image, SFO, ELF, SELF, boot). `ps3-boot` run on the GTA IV disc.
 
 ---
 
-## PS3-ADR-004 — No decryption or console-security circumvention
+## PS3-ADR-004 — No decryption or console-security circumvention (superseded by PS3-ADR-012)
 
 **Date:** 2026-12-18
+
+**Superseded 2026-12-19.** `CLAUDE.md` rule 4 was changed (commit `cce6254`):
+decryption is allowed; decrypted files must not be published on GitHub. See
+PS3-ADR-012.
 
 **Problem.** Retail PS3 executables are encrypted SELF files; RAGE packages may
 be encrypted.
@@ -378,13 +382,14 @@ PowerShell hangs on this PC.
 key, `Root` and `TrustedPublisher` present (`status` exits 0). Running `install`
 again with the certificate already trusted keeps it and exits 0 without asking
 for confirmation.
-`./tools/build-launcher-msi.sh` → exe (13,285,528 bytes, SHA-256
-`00271fc3228254277c331c5d4708507723669fbaf3dca4f154df82444ee9f4c8`) and MSI
-(4,587,520 bytes, SHA-256
-`0dd3f50793ee58af0689882c13446a1259a37101ece7cee0be849b72b59c2564`) both
+`./tools/build-launcher-msi.sh` → exe (13,327,000 bytes, SHA-256
+`4b4c0a4569aa8dd7a80e50286c5805cce247447ae5b6e31092419d3bdccca112`) and MSI
+(4,603,904 bytes, SHA-256
+`23837c111e444b834866b01045db70b4b850ba9f7fbd8fd8487f32e3e456f1a5`) both
 verified by `signtool verify /pa /v` with 0 errors and a DigiCert RFC 3161
-timestamp (rebuilt after adding the RAGE RPF2/RPF3 parser and the review
-fixes; the earlier build was 13,261,976 / 4,579,328 bytes). Silent install to a chosen folder installed the signed exe
+timestamp (rebuilt after adding disc/RAGE decryption, the Disc key
+field/`--dkey`, and the review fixes; the earlier build was 13,285,528 /
+4,587,520 bytes). Silent install to a chosen folder installed the signed exe
 (`signtool verify /pa` passes, `--version` = 0.1.0); uninstall exited 0 and
 removed the exe and product registration (leftover shortcut and HKCU key on
 this PC are caused by a stale registration from an earlier test install, see
@@ -392,9 +397,14 @@ this PC are caused by a stale registration from an earlier test install, see
 
 ---
 
-## PS3-ADR-010 — The test disc's payloads are encrypted retail disc data; GTA IV cannot run from this image
+## PS3-ADR-010 — The test disc's payloads are encrypted retail disc data; GTA IV cannot run from this image (superseded by PS3-ADR-012)
 
 **Date:** 2026-12-18
+
+**Superseded 2026-12-19.** Rule 4 now allows decryption; with a supplied disc
+key the preflight decrypts disc sectors and parses the RAGE packages and the
+SELF wrapper. The "no decryption" decision no longer applies; the historical
+observed facts below are kept. See PS3-ADR-012.
 
 **Problem.** The user asked to get GTA IV running on the PS3 port. The boot
 preflight fails on the provided disc at `EBOOT.BIN` and the 38 `.rpf`
@@ -458,9 +468,15 @@ range.
 
 ---
 
-## PS3-ADR-011 — RAGE RPF2/RPF3 parser for plaintext archives; ISO decryption declined
+## PS3-ADR-011 — RAGE RPF2/RPF3 parser for plaintext archives; ISO decryption declined (superseded by PS3-ADR-012)
 
 **Date:** 2026-12-19
+
+**Superseded 2026-12-19.** Rule 4 now allows decryption. The plaintext parser
+and loader decisions below still stand, but the parser now also decrypts GTA IV
+RAGE tables of contents, inflates compressed entries and accepts the real
+archive traits observed on the disc (little-endian PS3 fields, root name `/`).
+See PS3-ADR-012.
 
 **Problem.** The user asked to decrypt the ISO and then build the RPF parser.
 
@@ -535,3 +551,98 @@ integration; tombox-launcher: 10). `ps3-boot` on the GTA IV ISO still exits 1
 with 2 blockers; `ps3-inspect --rpf PS3_GAME/USRDIR/ps3.rpf` fails loudly with
 `no RPF2/RPF3 header: 63035392 bytes, first bytes [b6 49 af c9], entropy
 7.9973 bits/byte over 65536 bytes` (exit 1).
+
+---
+
+## PS3-ADR-012 — Decrypt disc sectors and RAGE tables with supplied/public keys; keep decrypted data out of GitHub
+
+**Date:** 2026-12-19
+
+**Problem.** The user corrected the reading of `CLAUDE.md` rule 4 (changed in
+commit `cce6254`): "You are absolutley allowed to decrypt files if needed.
+Only thing is do not give decrypted files to github users (you can give
+decrypted items from the launcher)". PS3-ADR-004, PS3-ADR-010 and PS3-ADR-011
+were based on the old no-decryption rule. The real GTA IV disc needs disc
+sector decryption, RAGE TOC decryption and DEFLATE inflation before its
+packages and SELF wrapper can be read.
+
+**Evidence.**
+- Sector cipher: AES-128-CBC per 2048-byte sector, IV = 12 zero bytes ||
+  big-endian LBA, encrypted sectors from the sector 0 region table (already
+  parsed by `DiscRegions`). Public Redump disc key for BLUS30127 v01.01:
+  `80004375BD894862186281CA9305C377` (not in the image).
+- Observed on the disc with that key: `EBOOT.BIN` starts `SCE\0` (SELF v2, key
+  revision 0x0001, ELF64 `ET_EXEC` big-endian PowerPC64, entry `0x10e6e20`, 8
+  program headers, 8 segments: 5 encrypted, 0 zlib-compressed, 3 plain,
+  metadata offset `0x410`, header 2432 bytes, data 18,466,440 bytes);
+  `audio.rpf`, `common.rpf`, `ps3.rpf` start `RPF2` with little-endian fields,
+  header tag `0xffffffff`, `FileDecryptionTag` 0, root name `/`; the 35
+  `ps3/audio/sfx/*.rpf` are `RPF3`.
+- RAGE TOC cipher: 16-byte blocks, each decrypted by 16 chained AES-256-ECB
+  operations with the public GTA IV RAGE key
+  `1AB56FED7EC3FF01227B691533975DCE47D769653FF775426A96CD6D5307565D`. With
+  it all 38 packages parse: `audio.rpf` 10 files, `common.rpf` 461 files
+  (333 compressed), `ps3.rpf` 864 files (179 binary, 685 resource, 174
+  compressed). Compressed binary entries are raw DEFLATE (zlib accepted too)
+  and must inflate to the declared size; extracted compressed
+  `ps3.rpf:data/gta4ps3.png` (9415 bytes) equals plaintext `ICON0.PNG` byte for
+  byte.
+- Still encrypted / unsupported: SELF segment payloads (5 of 8 segments),
+  RAGE resource entries, `FileDecryptionTag` archives, RPF3 hash names.
+
+**Options.**
+1. Implement decryption with user-supplied disc key and the public GTA IV RAGE
+   key; write decrypted output only to user-chosen local paths; never commit
+   or publish decrypted game data.
+2. Keep the no-decryption rule.
+3. Hardcode the disc key or commit decrypted files.
+
+**Decision.** Option 1, as now stated by rule 4.
+- `crypto.rs` (new, zero dependencies): AES-128/256, CBC, GTA IV RAGE
+  encrypt/decrypt, checked with FIPS-197 and NIST SP 800-38A vectors.
+- `inflate.rs` (new, zero dependencies): raw DEFLATE and zlib with Adler-32,
+  bounded by the expected output size.
+- `disc.rs`: `DiscKey` (32 hex digits, 16-byte or 32-hex key file; Debug
+  redacts), `DiscCrypto`, `DiscImage::open_with_key`; reads decrypt encrypted
+  sectors; `open` keeps reading as stored. A malformed region table plus a key
+  fails at open.
+- `rpf.rs`: decrypt tagged TOCs; accept root named `/`; `read`/`read_path`
+  return `Result<Vec<u8>>` and inflate compressed binary entries;
+  `FileDecryptionTag` and resource entries fail loudly; `describe()` reports
+  the decryption state.
+- `boot.rs`: `preflight_with_key`; messages distinguish "no key supplied"
+  from "read with the supplied key but still encrypted/corrupt"
+  (`--dkey <32 hex digits or key file>`).
+- Binaries/launcher: `ps3-boot <iso> [--dkey]`, `ps3-inspect [--dkey]
+  [--extract <path> <out>] [--rpf-extract <rpf> <inner> <out>]`, launcher
+  Config `disc_key`, `--launch ... [--dkey]`, `InvalidDiscKey`,
+  `launch_game(..., disc_key, ...)`.
+
+**Rejected.** Option 2 contradicts rule 4. Option 3 publishes decrypted game
+files or bakes the disc key into the repository; the disc key is supplied by
+putting `--dkey` on the command line or in the local `launcher.conf` (the
+public GTA IV RAGE key and the published disc key appear in docs/source as
+format constants/examples only, and no decrypted game data is stored in the
+repository).
+
+**Risks / limits.** SELF segment decryption (AES-CTR/key table, loader ERK
+keys) is not implemented, so the real `EBOOT.BIN` ELF payload still cannot be
+loaded and the disc preflight still has 1 blocker. RAGE resource entries
+(`.cpfl` etc.), `FileDecryptionTag` archives and RPF3 names are not handled.
+A wrong disc key is only detected indirectly by the loud parser failures. The
+game still needs SPU, PRX/NID, RSX and host services.
+
+**Tests.** `crypto.rs` (4), `inflate.rs` (6), `disc.rs` (key parsing,
+encrypted-sector read with synthetic key), `rpf.rs` (RAGE TOC decryption,
+raw/zlib inflation, root `/`, wrong sizes, corrupt deflate),
+`boot.rs` (encrypted ISO with key, without key, wrong key, encrypted file
+payloads and corrupt TOCs), launcher (invalid disc key). `cargo test --release
+-p tombox-ps3 --locked`: 133 unit + 4 integration pass; `tombox-launcher`:
+11 pass. Real disc: `ps3-boot --dkey ...` exit 1 with 1 blocker (RAGE step Ok,
+38 packages); `ps3-inspect --rpf ps3.rpf` exit 0; extracted PNG matches
+`ICON0.PNG`. `playbox-launcher --launch <iso> --dkey <key>` →
+`PreflightBlocked(1)` exit 1; without the key `PreflightBlocked(2)`; an
+invalid key → `InvalidDiscKey` exit 1. MSI rebuilt: exe 13,327,000 bytes
+(SHA-256 `4b4c0a45...dccca112`), MSI 4,603,904 bytes (SHA-256
+`23837c11...e456f1a5`), both signed and verified (`signtool verify /pa /v`,
+0 errors, 0 warnings).

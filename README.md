@@ -16,8 +16,9 @@ The PS3 port is at the start of the work. What exists now:
 | PS3 disc image reader (UDF 2.50 hybrid + ISO9660 fallback) | implemented, unit-tested, run on the GTA IV PS3 disc |
 | PARAM.SFO parser | implemented, unit-tested, run on the GTA IV PS3 disc |
 | ELF64 big-endian PowerPC64 parser | implemented, unit-tested (synthetic fixture) |
-| PS3 SELF wrapper parser (plaintext headers only, no decryption) | implemented, unit-tested (synthetic fixture) |
-| RAGE RPF2/RPF3 package parser (`tombox_ps3::rpf`) | implemented, unit-tested (synthetic fixtures): plaintext header, table of contents, directory tree, data extent checks and uncompressed binary files; encrypted tables/files, compressed entries and resource entries fail loudly |
+| PS3 SELF wrapper parser (plaintext wrapper; segment decryption not implemented) | implemented, unit-tested (synthetic fixture), run on the GTA IV `EBOOT.BIN` wrapper after disc decryption |
+| Disc-sector and RAGE decryption (`tombox_ps3::crypto`, `disc`, `rpf`) | implemented, unit-tested (FIPS-197 and NIST vectors), verified on the GTA IV disc | AES-128/256 and CBC in `crypto.rs`; disc sectors decrypted on read with a supplied 16-byte per-disc key (AES-128-CBC, sector-number IV); GTA IV RAGE table-of-contents decryption (16 x AES-256-ECB, public GTA IV key); raw/zlib DEFLATE for compressed RPF entries. On the GTA IV disc with the public BLUS30127 disc key all 38 `.rpf` packages parse and files extract; SELF segment decryption is not implemented |
+| RAGE RPF2/RPF3 package parser (`tombox_ps3::rpf`) | implemented, unit-tested (synthetic fixtures), run on all 38 GTA IV `.rpf` packages | header, table of contents (RAGE-decrypted when tagged), directory tree, data extent checks, uncompressed and compressed (DEFLATE) binary files, `--rpf-extract`; `FileDecryptionTag` archives and RAGE resource entries fail loudly; RPF0/1/4+ unsupported |
 | Boot preflight (`ps3-boot`) | implemented; fails loudly on the test disc |
 | Cell PPE interpreter (big-endian PPC64, integer/FP subset) | implemented, unit-tested, runs the small test ELF |
 | Game execution (`tombox_ps3::exec`) | implemented, unit-tested on synthetic ISO, ELF and SELF images: loads `PS3_GAME/USRDIR/EBOOT.BIN` (plain ELF64 or plaintext SELF, `ET_EXEC`) and runs it on the PPE interpreter |
@@ -40,10 +41,18 @@ provided GTA IV disc:
    35 under `PS3_GAME/USRDIR/ps3/audio/sfx/`) start in the same encrypted
    sector range, so they have no plaintext RPF header.
 
-The disc key is not in the image, and decryption is out of scope for this
-project (no console-security circumvention or package decryption, `CLAUDE.md`
-rule 4). Even with a decrypted image, the port has no SPU emulation, no
-PRX/NID layer, no RSX GPU backend and no input, audio or storage, so GTA IV
+The disc key is not in the ISO image. `CLAUDE.md` rule 4 allows decryption for
+local use but says not to publish decrypted game files on GitHub, so the key
+must be supplied: `--dkey <32 hex digits | key file>` on `ps3-boot` /
+`ps3-inspect` / `playbox-launcher --launch`, or the launcher's Disc key field.
+With the public BLUS30127 disc key `ps3-boot --dkey ...` reads the encrypted
+sectors decrypted, opens **all 38 `.rpf` packages** (RAGE tables decrypted;
+real trees, compressed files extract; extracted `data/gta4ps3.png` equals the
+disc's plaintext `ICON0.PNG`) and reads the `EBOOT.BIN` **SELF wrapper** (SELF
+v2, key revision 0x0001, ELF64 `ET_EXEC` big-endian PowerPC64, entry
+`0x10e6e20`, 8 segments, 5 encrypted). One blocker remains: SELF segment
+decryption is not implemented. Even with it, the port has no SPU emulation,
+no PRX/NID layer, no RSX GPU backend and no input, audio or storage, so GTA IV
 cannot run yet.
 
 The disc metadata is valid: `PARAM.SFO` reports `Grand Theft Auto IV`
@@ -87,12 +96,17 @@ choose the install folder.
    press **Use Folder**. The launcher saves the folder and lists its `.iso`
    files.
 2. Choose the ISO in **Game ISO**.
-3. Choose when shaders compile:
+3. Optional: paste the 32-hex-digit disc key (or a path to a `.dkey` / key
+   file) into **Disc key (optional)**. With the key, retail PS3 disc sectors
+   are decrypted while reading, so the preflight can open RAGE packages and
+   the `EBOOT.BIN` SELF wrapper. The key is stored only in your local
+   `launcher.conf`.
+4. Choose when shaders compile:
    - **Compile Shaders Now** translates the disc's RSX shaders to GLSL text in
      `%LOCALAPPDATA%\PlayBox\shader-cache` before launch.
    - **Compile shaders on launch** makes **Launch Game** run the shader step
      right before the launch attempt.
-4. Press **Launch Game**. If "Compile shaders on launch" is ticked, the
+5. Press **Launch Game**. If "Compile shaders on launch" is ticked, the
    launcher compiles the shaders first and stops on a shader error. It then
    runs the PS3 boot preflight and, when the preflight passes, loads
    `PS3_GAME/USRDIR/EBOOT.BIN` and runs it on the Cell PPE interpreter with the
@@ -120,26 +134,39 @@ list. The short version:
   scanned yet: the RPF parser exists (`rpf.rs`), but shader precompilation
   does not read package contents yet. A disc with no CgBinaryProgram shader
   fails with an explicit error.
-- **RAGE package parser** (`tombox_ps3::rpf`): reads plaintext RPF2 (GTA IV)
-  and RPF3 (GTA IV audio) archives: header, table of contents, directory tree,
-  data extent checks and uncompressed binary files. Encrypted tables or file
-  contents, compressed entries, RAGE resource entries and malformed data fail
-  loudly; nothing is decrypted or decompressed. `ps3-inspect <iso> --rpf
-  <disc-path>` lists a package's files. Tested with synthetic archives only.
-- **GTA IV test disc**: `EBOOT.BIN` and all 38 `.rpf` packages start in the
-  encrypted sector range of the retail disc image (decryption out of scope),
-  so `--compile-shaders` fails with "no RSX shader programs found" (RPF not
-  scanned), `--launch` reports `PreflightBlocked(2)`, and
+- **Decryption** (`tombox_ps3::crypto`, `disc.rs`, `rpf.rs`): retail PS3
+  images store part of the disc in encrypted 2048-byte sectors (AES-128-CBC,
+  IV = sector number, 16-byte per-disc key). Give the key with `--dkey` (or
+  the launcher field) and file reads decrypt those sectors. The RAGE RPF
+  parser decrypts a tagged table of contents with the public GTA IV RAGE
+  cipher (16 x AES-256-ECB per block), inflates compressed entries (raw
+  DEFLATE or zlib) and reads uncompressed binary entries. Archives with a
+  non-zero `FileDecryptionTag` and RAGE resource entries fail loudly. SELF
+  segment decryption is not implemented.
+- **RAGE package parser** (`tombox_ps3::rpf`): reads RPF2 (GTA IV) and RPF3
+  (GTA IV audio) archives: header, table of contents, directory tree, data
+  extent checks and binary files. `ps3-inspect --dkey <key> --rpf <disc-path>`
+  lists a package's files; `--rpf-extract <rpf-path> <inner-path> <out>`
+  writes one (decompressed) file locally. Tested with synthetic archives and
+  with all 38 packages of the GTA IV disc.
+- **GTA IV test disc**: without a disc key `EBOOT.BIN` and all 38 `.rpf`
+  packages read as ciphertext, so `--launch` reports `PreflightBlocked(2)`,
+  `--compile-shaders` fails with "no RSX shader programs found", and
   `--launch --compile-shaders-on-launch` stops with `ShaderCompileFailed`.
-  No PS3 game has run yet; execution is tested with synthetic ELF, SELF and
-  ISO images built inside the test suite.
+  With the public BLUS30127 disc key (`--dkey <32 hex digits>`), the preflight
+  opens all 38 `.rpf` packages and the `EBOOT.BIN` SELF wrapper, leaving one
+  blocker (SELF segment decryption not implemented): `--launch --dkey ...`
+  reports `PreflightBlocked(1)`. No PS3 game has run yet; execution is tested
+  with synthetic ELF, SELF and ISO images built inside the test suite.
 
-Settings are saved to `%APPDATA%\PlayBox\launcher.conf`. Headless modes:
+Settings are saved to `%APPDATA%\PlayBox\launcher.conf` (including the optional
+disc key). Without `--dkey`, headless `--launch` uses the disc key saved in
+`launcher.conf`. Headless modes:
 
 ```
 playbox-launcher --scan <folder>
 playbox-launcher --compile-shaders <iso>
-playbox-launcher --launch <iso> [--compile-shaders-on-launch]
+playbox-launcher --launch <iso> [--compile-shaders-on-launch] [--dkey <spec>]
 ```
 
 ## Build
@@ -186,22 +213,28 @@ the publisher.
 ## Usage
 
 ```
-ps3-inspect <disc.iso> [--tree] [--sfo] [--eboot] [--all] [--depth N] [--file <path>] [--rpf <path>]
-ps3-boot <disc.iso>
+ps3-inspect <disc.iso> [--tree] [--sfo] [--eboot] [--all] [--depth N] [--file <path>]
+            [--rpf <path>] [--rpf-extract <rpf-path> <inner-path> <out>]
+            [--extract <path> <out>] [--dkey <spec>]
+ps3-boot <disc.iso> [--dkey <spec>]
 ps3-run <elf-file> [--max-steps N]
 ```
 
-`ps3-inspect` reads the disc filesystem and prints facts; `--rpf <path>` parses
-an RPF2/RPF3 package on the disc and lists its files (it fails loudly for
-encrypted or malformed packages). `ps3-boot` runs the
-boot preflight and exits non-zero when a required platform layer is missing.
-`ps3-run` runs a plain ELF64 PPC64 file on the Cell PPE interpreter and exits
-non-zero when an instruction or system layer is not supported.
+`--dkey` takes 32 hexadecimal digits or a path to a key file (16 raw bytes or
+32 hex digits). `ps3-inspect` reads the disc filesystem and prints facts;
+`--rpf <path>` parses an RPF2/RPF3 package on the disc and lists its files;
+`--rpf-extract` and `--extract` write a file locally (decrypted/decompressed).
+`ps3-boot` runs the boot preflight and exits non-zero when a required platform
+layer is missing. `ps3-run` runs a plain ELF64 PPC64 file on the Cell PPE
+interpreter and exits non-zero when an instruction or system layer is not
+supported.
 
-Example on the test disc:
+Example on the test disc (the key is the public BLUS30127 disc key; decrypted
+output goes only to local files, never to this repository):
 
 ```
-ps3-boot "GTAIV/Grand Theft Auto IV (USA) (En,Fr,De,Es,It).iso"
+ps3-boot "GTAIV/Grand Theft Auto IV (USA) (En,Fr,De,Es,It).iso" --dkey 80004375BD894862186281CA9305C377
+ps3-inspect "GTAIV/Grand Theft Auto IV (USA) (En,Fr,De,Es,It).iso" --dkey 80004375BD894862186281CA9305C377 --rpf PS3_GAME/USRDIR/ps3.rpf
 ```
 
 ## Repository layout
@@ -240,10 +273,14 @@ ue/                     Xbox-era Unreal level import plugin (legacy)
 Interoperability research on discs and binaries the user is authorised to
 analyse.
 
-- No console-security circumvention, key extraction or package decryption.
-  The SELF parser reads plaintext headers only and reports encrypted payloads
-  as unsupported; the RPF parser reads plaintext tables and uncompressed
-  files only and reports encrypted or compressed entries as unsupported.
+- Decryption for local use is allowed (`CLAUDE.md` rule 4); publishing
+  decrypted game files on GitHub is not. The tools decrypt only when you
+  supply the disc key (or use the public GTA IV RAGE key for RPF tables of
+  contents), and extracted files are written only where you ask. Decrypted
+  game data is never committed to this repository.
+- The SELF parser reads the wrapper only and reports encrypted SELF segments
+  as unsupported; the RPF parser does not extract RAGE resource entries and
+  refuses archives whose `FileDecryptionTag` marks file payloads encrypted.
 - Game executables and assets are not distributed with this project.
 - Not affiliated with Microsoft, Sony or any game publisher. PlayStation, PS3
   and Xbox are trademarks of their owners.

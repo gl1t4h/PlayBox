@@ -5,8 +5,8 @@ mod ui;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use tombox_launcher::{
-    compile_shaders, default_shader_cache_dir, launch_game, scan_isos, LaunchOutcome, APP_NAME,
-    APP_VERSION,
+    compile_shaders, default_config_path, default_shader_cache_dir, launch_game, scan_isos, Config,
+    LaunchOutcome, APP_NAME, APP_VERSION,
 };
 
 const USAGE: &str = "\
@@ -17,10 +17,12 @@ Usage:
   playbox-launcher --scan <folder>      List ISO files in a folder
   playbox-launcher --compile-shaders <iso>
                                         Compile shaders ahead of launch
-  playbox-launcher --launch <iso> [--compile-shaders-on-launch]
+  playbox-launcher --launch <iso> [--compile-shaders-on-launch] [--dkey <spec>]
                                         Compile shaders (optional), boot preflight, run
-                                        EBOOT.BIN; exit code = game exit code (low 8
-                                        bits), or 1 for every other outcome
+                                        EBOOT.BIN; --dkey takes 32 hex digits or a key
+                                        file and decrypts encrypted disc sectors; exit
+                                        code = game exit code (low 8 bits), or 1 for
+                                        every other outcome
   playbox-launcher --version
   playbox-launcher --help
 ";
@@ -81,17 +83,31 @@ fn main() -> ExitCode {
                 return usage_error("--launch needs an ISO file");
             };
             let mut compile = false;
-            for arg in &args[2..] {
-                match arg.as_str() {
+            let mut dkey: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
                     "--compile-shaders-on-launch" => compile = true,
+                    "--dkey" => {
+                        i += 1;
+                        match args.get(i) {
+                            Some(spec) => dkey = Some(spec.clone()),
+                            None => return usage_error("--dkey needs 32 hex digits or a key file"),
+                        }
+                    }
                     other => return usage_error(&format!("unknown option: {other}")),
                 }
+                i += 1;
             }
+            // --dkey overrides the disc key saved in launcher.conf (the GUI
+            // uses the saved key); without either, the image is read as stored.
+            let key_spec = dkey.or_else(|| Config::load(&default_config_path()).disc_key);
             let mut log = Vec::new();
             let outcome = launch_game(
                 &PathBuf::from(iso),
                 compile,
                 &default_shader_cache_dir(),
+                key_spec.as_deref(),
                 &mut log,
             );
             print_log(&log);

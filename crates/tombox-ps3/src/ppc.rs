@@ -425,7 +425,8 @@ impl Ppc64 {
     /// Load a plaintext PS3 SELF wrapping an ELF64 `ET_EXEC` PPC64 file.
     ///
     /// Encrypted payloads (retail SELFs) and zlib-compressed segments are
-    /// rejected loudly: this crate never decrypts or decompresses SELF data.
+    /// rejected loudly: SELF segment decryption and decompression are not
+    /// implemented.
     /// `ET_DYN`/PRX modules are rejected like in [`Ppc64::load_elf`].
     pub fn load_self(data: &[u8]) -> Result<Self> {
         let s = SelfFile::parse(data)?;
@@ -435,7 +436,7 @@ impl Ppc64 {
             .ok_or_else(|| Error::Format("SELF has no embedded ELF header".into()))?;
         if s.is_encrypted() {
             return Err(Error::Unsupported(
-                "SELF payload is encrypted; decryption is not implemented (and out of scope)"
+                "SELF payload is encrypted; SELF segment decryption is not implemented"
                     .into(),
             ));
         }

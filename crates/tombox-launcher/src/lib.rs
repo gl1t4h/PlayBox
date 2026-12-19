@@ -9,9 +9,9 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use tombox_ps3::boot::{preflight, StepStatus};
+use tombox_ps3::boot::{preflight_with_key, StepStatus};
 use tombox_ps3::exec::DEFAULT_MAX_STEPS;
-use tombox_ps3::{run_disc, shaders, RunStop};
+use tombox_ps3::{run_disc, shaders, DiscKey, RunStop};
 
 pub const APP_NAME: &str = "PlayBox Launcher";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -25,6 +25,9 @@ pub struct Config {
     pub selected_iso: Option<PathBuf>,
     /// Compile shaders right before launch instead of only on request.
     pub compile_shaders_on_launch: bool,
+    /// Optional PS3 disc key: 32 hex digits or a path to a `.dkey` / key file.
+    /// Kept in the local settings file only; never committed.
+    pub disc_key: Option<String>,
 }
 
 impl Config {
@@ -47,6 +50,9 @@ impl Config {
                 }
                 "compile_shaders_on_launch" => {
                     config.compile_shaders_on_launch = value.trim() == "true";
+                }
+                "disc_key" if !value.trim().is_empty() => {
+                    config.disc_key = Some(value.trim().to_string());
                 }
                 _ => {}
             }
@@ -72,6 +78,9 @@ impl Config {
             "compile_shaders_on_launch={}\n",
             self.compile_shaders_on_launch
         ));
+        if let Some(key) = &self.disc_key {
+            text.push_str(&format!("disc_key={key}\n"));
+        }
         fs::write(path, text)
     }
 }
@@ -160,6 +169,8 @@ pub fn compile_shaders(iso: &Path, cache_dir: &Path, log: &mut Vec<String>) -> b
 pub enum LaunchOutcome {
     /// The ISO path does not exist.
     InvalidIso,
+    /// The configured disc key could not be parsed or read; launch stopped.
+    InvalidDiscKey(String),
     /// A requested shader compilation step failed; launch stopped.
     ShaderCompileFailed,
     /// The boot preflight reported `n` blockers; the game did not start.
@@ -176,6 +187,9 @@ pub enum LaunchOutcome {
 /// Launch a game: optionally compile shaders right before launch, run the PS3
 /// boot preflight, then execute `EBOOT.BIN` on the PS3 execution layer.
 ///
+/// `disc_key` is an optional key spec (32 hex digits or a path to a `.dkey` /
+/// 16-byte key file). With a key, the preflight reads encrypted disc sectors
+/// decrypted (and can open RAGE packages with an encrypted table of contents).
 /// The program runs until it exits through an LV2 syscall or reaches
 /// [`DEFAULT_MAX_STEPS`] instructions. Load and execution errors are reported
 /// as [`LaunchOutcome::ExecutionFailed`] with the real error text.
@@ -183,6 +197,7 @@ pub fn launch_game(
     iso: &Path,
     compile_on_launch: bool,
     cache_dir: &Path,
+    disc_key: Option<&str>,
     log: &mut Vec<String>,
 ) -> LaunchOutcome {
     if !iso.is_file() {
@@ -192,12 +207,25 @@ pub fn launch_game(
         ));
         return LaunchOutcome::InvalidIso;
     }
+    let key = match disc_key {
+        Some(spec) => match DiscKey::parse_spec(spec) {
+            Ok(k) => {
+                log.push("Disc key loaded: encrypted disc sectors will be read decrypted.".to_string());
+                Some(k)
+            }
+            Err(err) => {
+                log.push(format!("Cannot launch: disc key is invalid: {err}"));
+                return LaunchOutcome::InvalidDiscKey(err.to_string());
+            }
+        },
+        None => None,
+    };
     if compile_on_launch && !compile_shaders(iso, cache_dir, log) {
         log.push("Launch stopped: shader compilation did not succeed.".to_string());
         return LaunchOutcome::ShaderCompileFailed;
     }
     log.push(format!("Running PS3 boot preflight: {}", iso.display()));
-    let report = preflight(iso);
+    let report = preflight_with_key(iso, key.as_ref());
     for step in &report.steps {
         let tag = match step.status {
             StepStatus::Ok => "ok  ",
@@ -296,6 +324,7 @@ mod tests {
             iso_dir: Some(PathBuf::from(r"C:\Games\ISOs")),
             selected_iso: Some(PathBuf::from(r"C:\Games\ISOs\game=1.iso")),
             compile_shaders_on_launch: true,
+            disc_key: Some("80004375BD894862186281CA9305C377".to_string()),
         };
         cfg.save(&path).unwrap();
         assert_eq!(Config::load(&path), cfg);
@@ -304,10 +333,25 @@ mod tests {
     }
 
     #[test]
+    fn launch_reports_an_invalid_disc_key() {
+        let dir = temp_dir("dkey");
+        let iso = dir.join("fake.iso");
+        fs::write(&iso, b"not a disc image").unwrap();
+        let mut log = Vec::new();
+        let outcome = launch_game(&iso, false, &dir.join("cache"), Some("not-a-key"), &mut log);
+        assert!(matches!(outcome, LaunchOutcome::InvalidDiscKey(_)), "{outcome:?}");
+        assert!(
+            log.iter().any(|l| l.contains("disc key is invalid")),
+            "{log:?}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn launch_rejects_missing_iso() {
         let mut log = Vec::new();
         let missing = std::env::temp_dir().join("tombox-launcher-no-such-iso.iso");
-        let outcome = launch_game(&missing, false, &std::env::temp_dir(), &mut log);
+        let outcome = launch_game(&missing, false, &std::env::temp_dir(), None, &mut log);
         assert_eq!(outcome, LaunchOutcome::InvalidIso);
         assert!(
             log.iter().any(|l| l.contains("ISO file not found")),
@@ -321,7 +365,7 @@ mod tests {
         let iso = dir.join("fake.iso");
         fs::write(&iso, b"not a disc image").unwrap();
         let mut log = Vec::new();
-        let outcome = launch_game(&iso, true, &dir.join("cache"), &mut log);
+        let outcome = launch_game(&iso, true, &dir.join("cache"), None, &mut log);
         assert_eq!(outcome, LaunchOutcome::ShaderCompileFailed);
         assert!(
             log.iter().any(|l| l.starts_with("Compiling shaders")),
@@ -380,7 +424,7 @@ mod tests {
         let iso = dir.join("fake.iso");
         fs::write(&iso, b"not a disc image").unwrap();
         let mut log = Vec::new();
-        let outcome = launch_game(&iso, false, &dir.join("cache"), &mut log);
+        let outcome = launch_game(&iso, false, &dir.join("cache"), None, &mut log);
         assert_eq!(outcome, LaunchOutcome::PreflightBlocked(1));
         assert!(
             log.iter().any(|l| l.contains("Running PS3 boot preflight")),
@@ -626,7 +670,7 @@ mod tests {
         let elf = hello_elf(b"hello from the game\n", 5);
         fs::write(&iso, bootable_iso(&[("EBOOT.BIN", &elf)])).unwrap();
         let mut log = Vec::new();
-        let outcome = launch_game(&iso, false, &dir.join("cache"), &mut log);
+        let outcome = launch_game(&iso, false, &dir.join("cache"), None, &mut log);
         match outcome {
             LaunchOutcome::GameExited { code, steps } => {
                 assert_eq!(code, 5);
@@ -660,7 +704,7 @@ mod tests {
         .unwrap();
         let cache = dir.join("cache");
         let mut log = Vec::new();
-        let outcome = launch_game(&iso, true, &cache, &mut log);
+        let outcome = launch_game(&iso, true, &cache, None, &mut log);
         match outcome {
             LaunchOutcome::GameExited { code, .. } => assert_eq!(code, 0, "{log:?}"),
             other => panic!("unexpected outcome {other:?} log: {log:?}"),
@@ -694,7 +738,7 @@ mod tests {
         elf[0x1000..0x1004].copy_from_slice(&0u32.to_be_bytes());
         fs::write(&iso, bootable_iso(&[("EBOOT.BIN", &elf)])).unwrap();
         let mut log = Vec::new();
-        let outcome = launch_game(&iso, false, &dir.join("cache"), &mut log);
+        let outcome = launch_game(&iso, false, &dir.join("cache"), None, &mut log);
         assert!(
             matches!(outcome, LaunchOutcome::ExecutionFailed(_)),
             "unexpected outcome {outcome:?} log: {log:?}"

@@ -1,17 +1,23 @@
 //! RAGE Package File (RPF2 / RPF3) archive parser for GTA IV.
 //!
 //! Reads the plaintext header, table of contents, name table and directory
-//! tree of an RPF2 (GTA IV) or RPF3 (GTA IV audio) archive. Nothing is
-//! decrypted or decompressed: encrypted tables or file contents, compressed
-//! entries and RAGE resource entries fail loudly and name the reason.
+//! tree of an RPF2 (GTA IV) or RPF3 (GTA IV audio) archive. A table of
+//! contents with a non-zero header decryption tag is decrypted with the
+//! public GTA IV RAGE cipher (16 chained AES-256-ECB operations per 16-byte
+//! block). Compressed binary entries are inflated (raw DEFLATE, or zlib if a
+//! zlib header is present). Archives with a non-zero `FileDecryptionTag`,
+//! RAGE resource entries and malformed data fail loudly and name the reason.
 //!
 //! Layout (public documentation: GTAMods "RPF archive", Swage `rpf.md`,
 //! ThirteenAG GTAIV.EFLC.FusionFix `rpfloader.ixx`):
 //!
 //! * Header: 20 bytes, plus the GTA IV `FileDecryptionTag` at offset 20
 //!   (24 bytes total): magic `RPF2`/`RPF3`, table-of-contents size, entry
-//!   count, unknown, header decryption tag, file decryption tag. Fields use
-//!   the archive's byte order: big-endian on the PS3, little-endian on the PC.
+//!   count, unknown, header decryption tag, file decryption tag. Fields are
+//!   read in the archive's byte order. Retail GTA IV archives on the PS3 are
+//!   little-endian (observed on the disc, the same layout as PC archives),
+//!   although community sources describe PS3 archives as big-endian; both
+//!   orders are accepted by the detection below.
 //! * Table of contents at offset `0x800`: `entry_count` 16-byte entries, then
 //!   (RPF2 only) the NUL-terminated name table. RPF3 entries carry a 32-bit
 //!   name hash instead of a name offset.
@@ -23,15 +29,20 @@
 //! * Entry 0 is the root directory; a directory lists contiguous child entry
 //!   ranges (`entries_index`, `entries_count`).
 //!
-//! Endianness is detected from the header fields: big-endian (PS3) is tried
-//! first and little-endian is accepted only when the big-endian fields are
-//! implausible and the little-endian fields are plausible.
+//! Endianness is detected from the header fields: big-endian is tried first
+//! and little-endian is accepted when the big-endian fields are implausible
+//! and the little-endian fields are plausible; when both look plausible, a
+//! failed table parse is retried in the other order.
 
+use crate::crypto::{rage_decrypt, rage_encrypt};
 use crate::disc::DiscImage;
+use crate::inflate::{inflate_raw, inflate_zlib};
 use crate::{entropy, Error, Result};
 
 /// Start of the table of contents inside the archive.
 pub const TOC_START: usize = 0x800;
+/// Inflate cap for one compressed entry (bounds allocation on hostile archives).
+const MAX_INFLATED_ENTRY: u32 = 256 * 1024 * 1024;
 /// Size of one table-of-contents entry.
 pub const ENTRY_SIZE: usize = 16;
 /// Smallest header: the 20-byte RPF2/RPF3 header (no FileDecryptionTag).
@@ -45,6 +56,14 @@ pub const MAX_DEPTH: usize = 64;
 pub const DISC_PREFIX_LEN: usize = 64 * 1024;
 /// Largest table of contents the disc loader reads.
 pub const MAX_DISC_TOC: u64 = 64 * 1024 * 1024;
+/// Public GTA IV RAGE key (same on PC, Xbox 360 and PS3; documented by
+/// GTAMods "Cryptography" and community RPF tools). It encrypts the RPF
+/// table of contents and other RAGE "NG" blocks with 16 chained
+/// AES-256-ECB operations per 16-byte block.
+pub const GTA_IV_RAGE_KEY: [u8; 32] = [
+    0x1A, 0xB5, 0x6F, 0xED, 0x7E, 0xC3, 0xFF, 0x01, 0x22, 0x7B, 0x69, 0x15, 0x33, 0x97, 0x5D, 0xCE,
+    0x47, 0xD7, 0x69, 0x65, 0x3F, 0xF7, 0x75, 0x42, 0x6A, 0x96, 0xCD, 0x6D, 0x53, 0x07, 0x56, 0x5D,
+];
 
 const DIR_FLAG: u32 = 0x8000_0000;
 const RESOURCE_FLAG: u32 = 0x8000_0000;
@@ -106,8 +125,9 @@ pub struct RpfHeader {
     pub entry_count: u32,
     /// Unknown header word (`dwordC` in GTAMods; 0 in plain archives).
     pub unknown: u32,
-    /// Header decryption tag. Non-zero means the table of contents is
-    /// encrypted (RAGE AES) and cannot be read without decryption.
+    /// Header decryption tag. Non-zero (retail GTA IV archives use
+    /// `0xffffffff`) means the table of contents is encrypted with the GTA IV
+    /// RAGE cipher; [`RpfArchive::parse`] decrypts it.
     pub encryption_tag: u32,
     /// GTA IV `FileDecryptionTag`. Non-zero means file contents are
     /// encrypted. Zero for 20-byte headers and plaintext archives.
@@ -352,6 +372,7 @@ pub struct RpfArchive {
     header: RpfHeader,
     entries: Vec<RpfEntry>,
     toc_end: usize,
+    toc_decrypted: bool,
 }
 
 /// Describe data that does not start with an RPF header: size, first bytes
@@ -381,7 +402,7 @@ fn read_disc_toc(disc: &mut DiscImage, path: &str) -> Result<(Vec<u8>, u64)> {
     let header = RpfHeader::parse(&prefix)?;
     if header.file_encryption_tag != 0 {
         return Err(Error::Unsupported(format!(
-            "{}: file contents are encrypted (FileDecryptionTag {:#010x}): the RAGE key is not available and decryption is out of scope (CLAUDE.md rule 4)",
+            "{}: file contents are encrypted (FileDecryptionTag {:#010x}): RPF file payload decryption is not implemented",
             header.version.name(),
             header.file_encryption_tag
         )));
@@ -433,6 +454,11 @@ fn read_name(names: &[u8], off: usize, is_root: bool) -> std::result::Result<Str
     if name.is_empty() && !is_root {
         return Err(format!("entry name at offset {off:#x} is empty"));
     }
+    // Retail GTA IV archives name the root directory "/" (name table offset
+    // 0); every other name must be a single path component.
+    if is_root && name == "/" {
+        return Ok(name.to_string());
+    }
     if name == "." || name == ".." || name.contains('/') || name.contains('\\') {
         return Err(format!(
             "name {name:?} at offset {off:#x} is not a valid path component"
@@ -449,9 +475,10 @@ fn read_name(names: &[u8], off: usize, is_root: bool) -> std::result::Result<Str
 impl RpfArchive {
     /// Load an RPF2/RPF3 package from a disc image: read the header and the
     /// full table of contents (`DISC_PREFIX_LEN`, then a re-read up to the
-    /// TOC end; `MAX_DISC_TOC` cap), parse the tree and validate data extents
-    /// against the file size. Encrypted tables or file contents, truncated or
-    /// oversized tables and non-RPF data fail loudly.
+    /// TOC end; `MAX_DISC_TOC` cap), decrypt a tagged table of contents with
+    /// the GTA IV RAGE cipher, parse the tree and validate data extents
+    /// against the file size. Encrypted file contents (`FileDecryptionTag`),
+    /// truncated or oversized tables and non-RPF data fail loudly.
     pub fn from_disc(disc: &mut DiscImage, path: &str) -> Result<Self> {
         let (buf, size) = read_disc_toc(disc, path)?;
         let archive = Self::parse_owned(buf)?;
@@ -466,14 +493,27 @@ impl RpfArchive {
         Self::parse_owned(data.to_vec())
     }
 
+    /// Parse a whole archive held in memory (`data` is the complete package)
+    /// and validate data extents against its length. Needed when entry data
+    /// lies beyond the table-of-contents buffer kept by [`RpfArchive::from_disc`].
+    pub fn parse_full(data: Vec<u8>) -> Result<Self> {
+        let len = data.len() as u64;
+        let archive = Self::parse_owned(data)?;
+        archive.validate_extents(len)?;
+        Ok(archive)
+    }
+
     fn parse_owned(data: Vec<u8>) -> Result<Self> {
         let header = RpfHeader::parse(&data)?;
+        let mut data = data;
+        Self::apply_toc_cipher(&mut data, &header, true)?;
         match Self::parse_with_header(&data, header) {
             Ok((header, entries, toc_end)) => Ok(Self {
                 data,
                 header,
                 entries,
                 toc_end,
+                toc_decrypted: header.encryption_tag != 0,
             }),
             Err(first) => {
                 // Both byte orders can look plausible from the header fields
@@ -489,12 +529,17 @@ impl RpfArchive {
                 else {
                     return Err(first);
                 };
+                // Undo the first header's TOC cipher state, then apply the
+                // alternate header's, before retrying the table parse.
+                Self::apply_toc_cipher(&mut data, &header, false)?;
+                Self::apply_toc_cipher(&mut data, &alt_header, true)?;
                 match Self::parse_with_header(&data, alt_header) {
                     Ok((header, entries, toc_end)) => Ok(Self {
                         data,
                         header,
                         entries,
                         toc_end,
+                        toc_decrypted: header.encryption_tag != 0,
                     }),
                     Err(_) => Err(first),
                 }
@@ -502,19 +547,39 @@ impl RpfArchive {
         }
     }
 
+    /// Decrypt (or, with `decrypt = false`, re-encrypt) the table of contents
+    /// in place when the header's encryption tag is non-zero, using the GTA IV
+    /// RAGE cipher and [`GTA_IV_RAGE_KEY`]. A buffer shorter than the TOC end
+    /// is left unchanged; the caller's table parse reports the truncation.
+    fn apply_toc_cipher(data: &mut [u8], header: &RpfHeader, decrypt: bool) -> Result<()> {
+        if header.encryption_tag == 0 {
+            return Ok(());
+        }
+        let toc_end = usize::try_from(header.toc_end()).map_err(|_| {
+            Error::Format(format!(
+                "{} table of contents size overflows the address space",
+                header.version.name()
+            ))
+        })?;
+        if data.len() < toc_end {
+            return Ok(());
+        }
+        let toc = &mut data[TOC_START..toc_end];
+        if decrypt {
+            rage_decrypt(toc, &GTA_IV_RAGE_KEY);
+        } else {
+            rage_encrypt(toc, &GTA_IV_RAGE_KEY);
+        }
+        Ok(())
+    }
+
     /// Parse the table of contents, entries and tree for an already parsed
-    /// header. Returns the header, entries and table-of-contents end offset.
+    /// header (with the table of contents already in plaintext). Returns the
+    /// header, entries and table-of-contents end offset.
     fn parse_with_header(
         data: &[u8],
         header: RpfHeader,
     ) -> Result<(RpfHeader, Vec<RpfEntry>, usize)> {
-        if header.encryption_tag != 0 {
-            return Err(Error::Unsupported(format!(
-                "{} archive has an encrypted table of contents (tag {:#010x}): the RAGE key is not available and decryption is out of scope (CLAUDE.md rule 4)",
-                header.version.name(),
-                header.encryption_tag
-            )));
-        }
         let toc_end_u64 = header.toc_end();
         let toc_end = usize::try_from(toc_end_u64).map_err(|_| {
             Error::Format(format!(
@@ -634,6 +699,39 @@ impl RpfArchive {
 
     pub fn header(&self) -> &RpfHeader {
         &self.header
+    }
+
+    /// True when the table of contents was encrypted in the file and was
+    /// decrypted with the GTA IV RAGE cipher while parsing.
+    pub fn toc_decrypted(&self) -> bool {
+        self.toc_decrypted
+    }
+
+    /// One-line description of the parsed archive, including whether its table
+    /// of contents was decrypted.
+    pub fn describe(&self) -> String {
+        let h = &self.header;
+        let mut s = format!(
+            "{}, {} entries, {}-byte TOC at 0x800; ",
+            h.version.name(),
+            h.entry_count,
+            h.toc_size
+        );
+        if self.toc_decrypted {
+            s.push_str(&format!(
+                "TOC decrypted (GTA IV RAGE cipher, tag {:#010x})",
+                h.encryption_tag
+            ));
+        } else {
+            s.push_str("plaintext TOC");
+        }
+        if h.file_encryption_tag != 0 {
+            s.push_str(&format!(
+                "; file data encrypted (FileDecryptionTag {:#010x})",
+                h.file_encryption_tag
+            ));
+        }
+        s
     }
 
     pub fn entries(&self) -> &[RpfEntry] {
@@ -792,12 +890,14 @@ impl RpfArchive {
         Ok(())
     }
 
-    /// Read an uncompressed, unencrypted binary file entry's bytes from the
-    /// loaded buffer. Compressed entries, resource entries and files in an
-    /// archive with a non-zero `FileDecryptionTag` fail loudly. For archives
-    /// loaded with [`RpfArchive::from_disc`], only bytes inside the loaded
-    /// table-of-contents buffer are available.
-    pub fn read(&self, entry: &RpfEntry) -> Result<&[u8]> {
+    /// Read a binary file entry's bytes from the loaded buffer. Compressed
+    /// entries are inflated (raw DEFLATE, or zlib when a zlib header is
+    /// present) and must produce exactly the entry's uncompressed size.
+    /// Resource entries and files in an archive with a non-zero
+    /// `FileDecryptionTag` fail loudly. For archives loaded with
+    /// [`RpfArchive::from_disc`], only bytes inside the loaded table-of-contents
+    /// buffer are available.
+    pub fn read(&self, entry: &RpfEntry) -> Result<Vec<u8>> {
         match &entry.kind {
             RpfEntryKind::Directory { .. } => Err(Error::Format(format!(
                 "entry {} ({:?}) is a directory, not a file",
@@ -815,36 +915,71 @@ impl RpfArchive {
             } => {
                 if self.header.file_encryption_tag != 0 {
                     return Err(Error::Unsupported(format!(
-                        "entry {} ({:?}): files in this {} archive are encrypted (FileDecryptionTag {:#010x}): the RAGE key is not available and decryption is out of scope (CLAUDE.md rule 4)",
+                        "entry {} ({:?}): files in this {} archive are encrypted (FileDecryptionTag {:#010x}): RPF file payload decryption is not implemented",
                         entry.index,
                         entry.name,
                         self.header.version.name(),
                         self.header.file_encryption_tag
                     )));
                 }
-                if *compressed {
-                    return Err(Error::Unsupported(format!(
-                        "entry {} ({:?}): compressed RPF entry ({stored_size} bytes on disk, {size} bytes uncompressed): decompression is not implemented",
-                        entry.index, entry.name
-                    )));
-                }
                 let bound = format!(
                     "the available {} bytes (truncated archive or prefix; pass at least the whole archive)",
                     self.data.len()
                 );
-                match self.checked_data_range(entry, self.data.len() as u64, &bound)? {
-                    Some((start, end)) => Ok(&self.data[start..end]),
-                    None => Err(Error::Format(format!(
-                        "entry {} ({:?}) is not a file with data",
-                        entry.index, entry.name
-                    ))),
+                let (start, end) = match self.checked_data_range(entry, self.data.len() as u64, &bound)? {
+                    Some(r) => r,
+                    None => {
+                        return Err(Error::Format(format!(
+                            "entry {} ({:?}) is not a file with data",
+                            entry.index, entry.name
+                        )))
+                    }
+                };
+                let stored = &self.data[start..end];
+                if !*compressed {
+                    return Ok(stored.to_vec());
                 }
+                if *size > MAX_INFLATED_ENTRY {
+                    return Err(Error::Unsupported(format!(
+                        "entry {} ({:?}): declared uncompressed size {size} exceeds the {MAX_INFLATED_ENTRY}-byte inflate limit",
+                        entry.index, entry.name
+                    )));
+                }
+                let limit = *size as usize;
+                // Raw DEFLATE has no header; a stream whose first two bytes
+                // pass the RFC 1950 header check is treated as zlib (a raw
+                // stream that happens to match it would fail the Adler-32
+                // check and is not retried as raw).
+                let zlib_header = stored.len() >= 2
+                    && stored[0] & 0x0f == 8
+                    && stored[0] >> 4 <= 7
+                    && (u16::from(stored[0]) * 256 + u16::from(stored[1])) % 31 == 0;
+                let inflated = if zlib_header {
+                    inflate_zlib(stored, limit)
+                } else {
+                    inflate_raw(stored, limit)
+                }
+                .map_err(|e| {
+                    Error::Format(format!(
+                        "entry {} ({:?}): compressed RPF entry ({stored_size} bytes on disk, {size} bytes uncompressed): {e}",
+                        entry.index, entry.name
+                    ))
+                })?;
+                if inflated.len() != limit {
+                    return Err(Error::Format(format!(
+                        "entry {} ({:?}): compressed RPF entry decompressed to {} bytes, entry size is {size}",
+                        entry.index,
+                        entry.name,
+                        inflated.len()
+                    )));
+                }
+                Ok(inflated)
             }
         }
     }
 
     /// Read a file by path (see [`RpfArchive::find`]).
-    pub fn read_path(&self, path: &str) -> Result<&[u8]> {
+    pub fn read_path(&self, path: &str) -> Result<Vec<u8>> {
         let idx = self
             .find(path)
             .ok_or_else(|| Error::Format(format!("no file {path:?} in the RPF archive")))?;
@@ -976,31 +1111,70 @@ mod tests {
         }
         // The nested file's path has two hash components.
         assert!(files.iter().any(|f| f.path.split('/').count() == 2));
-        let mut contents: Vec<&[u8]> = files
+        let mut contents: Vec<Vec<u8>> = files
             .iter()
             .map(|f| arc.read(f.entry).unwrap())
             .collect();
         contents.sort();
-        assert_eq!(contents, [&b"vp"[..], &b"zzz"[..]]);
+        assert_eq!(contents, [b"vp".to_vec(), b"zzz".to_vec()]);
         arc.validate_extents(bytes.len() as u64).unwrap();
         let desc = arc.header().describe();
         assert!(desc.contains("RPF3, 4 entries"), "{desc}");
     }
 
     #[test]
-    fn rejects_encrypted_toc_and_names_the_rule() {
-        let mut bytes = rpf2_archive(&[("a.bin", b"abc")]);
-        set_u32(&mut bytes, 16, 0x0FFF_FFF9, ByteOrder::BigEndian);
-        let h = RpfHeader::parse(&bytes).unwrap();
-        assert!(h.is_encrypted());
-        assert_eq!(h.encryption_tag, 0x0FFF_FFF9);
-        assert!(h.describe().contains("TOC encrypted (tag 0x0ffffff9)"));
-        let err = RpfArchive::parse(&bytes).unwrap_err().to_string();
-        assert!(
-            err.contains("RPF2 archive has an encrypted table of contents (tag 0x0ffffff9)"),
-            "{err}"
+    fn decrypts_gta_iv_rage_encrypted_toc() {
+        use crate::test_support::rpf2_archive_le_encrypted_toc;
+        let bytes = rpf2_archive_le_encrypted_toc(
+            0xFFFF_FFFF,
+            &[("readme.txt", b"hello encrypted rpf"), ("dir/a.bin", &[1, 2, 3])],
         );
-        assert!(err.contains("decryption is out of scope (CLAUDE.md rule 4)"), "{err}");
+        // The header is plaintext in little-endian order, the TOC is not.
+        let h = RpfHeader::parse(&bytes).unwrap();
+        assert_eq!(h.order, ByteOrder::LittleEndian);
+        assert_eq!(h.encryption_tag, 0xFFFF_FFFF);
+        assert!(h.is_encrypted());
+        assert!(h.describe().contains("TOC encrypted (tag 0xffffffff)"), "{}", h.describe());
+        assert_ne!(&bytes[TOC_START..TOC_START + 4], b"\0\0\0\0");
+
+        let arc = RpfArchive::parse(&bytes).unwrap();
+        assert!(arc.toc_decrypted());
+        assert_eq!(arc.header().order, ByteOrder::LittleEndian);
+        assert_eq!(arc.header().entry_count, 4);
+        let desc = arc.describe();
+        assert!(desc.contains("RPF2, 4 entries, 2048-byte TOC at 0x800"), "{desc}");
+        assert!(desc.contains("TOC decrypted (GTA IV RAGE cipher, tag 0xffffffff)"), "{desc}");
+        assert_eq!(arc.read_path("readme.txt").unwrap(), b"hello encrypted rpf");
+        assert_eq!(arc.read_path("/DIR/A.BIN").unwrap(), &[1, 2, 3]);
+        arc.validate_extents(bytes.len() as u64).unwrap();
+
+        // A tagged archive whose TOC is not valid ciphertext fails loudly
+        // (the tree checks reject the garbage entries).
+        let mut corrupt = rpf2_archive_le(&[("a.bin", b"abc")]);
+        set_u32(&mut corrupt, 16, 0xFFFF_FFFF, ByteOrder::LittleEndian);
+        assert!(RpfArchive::parse(&corrupt).is_err());
+    }
+
+    #[test]
+    fn accepts_a_root_named_slash_and_rejects_slashes_in_other_names() {
+        // Retail GTA IV archives name the root directory "/".
+        let mut bytes = rpf2_archive(&[("a.bin", b"abc")]);
+        let pos = find_subslice(&bytes, b"root").unwrap();
+        bytes[pos] = b'/';
+        bytes[pos + 1] = 0;
+        // The name table now reads "/\0ot\0a.bin\0".
+        let arc = RpfArchive::parse(&bytes).unwrap();
+        assert_eq!(arc.root().name, "/");
+        assert_eq!(arc.files()[0].path, "a.bin");
+        assert_eq!(arc.read_path("a.bin").unwrap(), b"abc");
+
+        // A non-root entry named "/" is still rejected.
+        let mut bad = bytes.clone();
+        let root_off = u32::from_be_bytes(bad[TOC_START..TOC_START + 4].try_into().unwrap());
+        set_u32(&mut bad, entry_off(1), root_off, ByteOrder::BigEndian);
+        let err = RpfArchive::parse(&bad).unwrap_err().to_string();
+        assert!(err.contains("RPF2 entry 1: name \"/\""), "{err}");
+        assert!(err.contains("not a valid path component"), "{err}");
     }
 
     #[test]
@@ -1010,7 +1184,7 @@ mod tests {
         let arc = RpfArchive::parse(&bytes).unwrap();
         assert!(arc.header().is_encrypted());
         assert_eq!(arc.header().file_encryption_tag, 0xDEAD_BEEF);
-        let desc = arc.header().describe();
+        let desc = arc.describe();
         assert!(desc.contains("plaintext TOC"), "{desc}");
         assert!(
             desc.contains("file data encrypted (FileDecryptionTag 0xdeadbeef)"),
@@ -1019,15 +1193,26 @@ mod tests {
         let idx = arc.find("a.bin").unwrap();
         let err = arc.read(arc.entry(idx).unwrap()).unwrap_err().to_string();
         assert!(err.contains("FileDecryptionTag 0xdeadbeef"), "{err}");
-        assert!(err.contains("decryption is out of scope (CLAUDE.md rule 4)"), "{err}");
+        assert!(err.contains("RPF file payload decryption is not implemented"), "{err}");
     }
 
     #[test]
-    fn refuses_compressed_entries() {
-        let mut bytes = rpf2_archive(&[("a.bin", b"abcdefgh")]);
-        // Entry 1 is a.bin: mark compressed with 3 bytes stored.
+    fn inflates_compressed_rpf_entries() {
+        // Raw DEFLATE (fixed Huffman) of "hello hello hello hello hello".
+        let deflate = [
+            0xcbu8, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0xc0, 0x4e, 0x02, 0x00,
+        ];
+        let mut bytes = rpf2_archive(&[("a.bin", &[0u8; 11])]);
+        // Entry 1 is a.bin at data offset 0x1000: store the deflate stream
+        // and mark the entry compressed (29 bytes uncompressed, 11 on disk).
+        let off = match &RpfArchive::parse(&bytes).unwrap().entry(1).unwrap().kind {
+            RpfEntryKind::Binary { offset, .. } => *offset as usize,
+            other => panic!("kind: {other:?}"),
+        };
+        bytes[off..off + deflate.len()].copy_from_slice(&deflate);
         let o = entry_off(1);
-        set_u32(&mut bytes, o + 12, COMPRESSED_FLAG | 3, ByteOrder::BigEndian);
+        set_u32(&mut bytes, o + 4, 29, ByteOrder::BigEndian);
+        set_u32(&mut bytes, o + 12, COMPRESSED_FLAG | deflate.len() as u32, ByteOrder::BigEndian);
         let arc = RpfArchive::parse(&bytes).unwrap();
         let idx = arc.find("a.bin").unwrap();
         let loc = arc.entry(idx).unwrap();
@@ -1039,15 +1224,54 @@ mod tests {
                 ..
             } => {
                 assert!(*compressed);
-                assert_eq!(*stored_size, 3);
-                assert_eq!(*size, 8);
+                assert_eq!(*stored_size, deflate.len() as u32);
+                assert_eq!(*size, 29);
             }
             other => panic!("kind: {other:?}"),
         }
-        let err = arc.read(loc).unwrap_err().to_string();
-        assert!(err.contains("compressed RPF entry (3 bytes on disk, 8 bytes uncompressed)"), "{err}");
-        assert!(err.contains("decompression is not implemented"), "{err}");
+        assert_eq!(arc.read(loc).unwrap(), b"hello hello hello hello hello");
         arc.validate_extents(bytes.len() as u64).unwrap();
+
+        // Declared uncompressed size that does not match the stream.
+        let mut wrong = bytes.clone();
+        set_u32(&mut wrong, o + 4, 30, ByteOrder::BigEndian);
+        let arc_wrong = RpfArchive::parse(&wrong).unwrap();
+        let err = arc_wrong
+            .read(arc_wrong.entry(idx).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("entry 1 (\"a.bin\"): compressed RPF entry decompressed to 29 bytes, entry size is 30"),
+            "{err}"
+        );
+
+        // Corrupt stream.
+        let mut corrupt = bytes.clone();
+        corrupt[off] = 0xff;
+        corrupt[off + 1] = 0xff;
+        let arc_bad = RpfArchive::parse(&corrupt).unwrap();
+        let err = arc_bad
+            .read(arc_bad.entry(idx).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("compressed RPF entry"), "{err}");
+    }
+
+    #[test]
+    fn inflates_zlib_wrapped_rpf_entries() {
+        // zlib header 78 9c + raw deflate of "abc" + Adler-32 0x024d0127.
+        let z = [0x78u8, 0x9c, 0x4b, 0x4c, 0x4a, 0x06, 0x00, 0x02, 0x4d, 0x01, 0x27];
+        let mut bytes = rpf2_archive(&[("a.bin", &[0u8; 11])]);
+        let off = match &RpfArchive::parse(&bytes).unwrap().entry(1).unwrap().kind {
+            RpfEntryKind::Binary { offset, .. } => *offset as usize,
+            other => panic!("kind: {other:?}"),
+        };
+        bytes[off..off + z.len()].copy_from_slice(&z);
+        let o = entry_off(1);
+        set_u32(&mut bytes, o + 4, 3, ByteOrder::BigEndian);
+        set_u32(&mut bytes, o + 12, COMPRESSED_FLAG | z.len() as u32, ByteOrder::BigEndian);
+        let arc = RpfArchive::parse(&bytes).unwrap();
+        assert_eq!(arc.read_path("a.bin").unwrap(), b"abc");
     }
 
     #[test]

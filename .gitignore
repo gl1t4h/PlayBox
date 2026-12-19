@@ -3,6 +3,17 @@ input/
 analysis/*.bin
 analysis/*.dump
 
+# Disc images, keys and decrypted game data — never commit (CLAUDE.md rule 4)
+*.dkey
+*.iso
+*.rpf
+*.img
+*.bik
+*.pup
+*.pkg
+decrypted/
+extracted/
+
 # Third-party reference source (studied, not ours to redistribute)
 refs/
 

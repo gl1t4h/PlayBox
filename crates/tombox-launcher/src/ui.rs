@@ -158,11 +158,15 @@ impl LauncherApp {
             &iso,
             self.config.compile_shaders_on_launch,
             &self.cache_dir,
+            self.config.disc_key.as_deref(),
             &mut lines,
         );
         self.extend_log(lines);
         self.status = match outcome {
             LaunchOutcome::InvalidIso => "Cannot launch: ISO file not found".to_string(),
+            LaunchOutcome::InvalidDiscKey(_) => {
+                "Cannot launch: disc key is invalid (see log)".to_string()
+            }
             LaunchOutcome::ShaderCompileFailed => {
                 "Cannot launch: shader compilation failed".to_string()
             }
@@ -248,6 +252,31 @@ impl eframe::App for LauncherApp {
                 if self.isos.is_empty() {
                     ui.label("No ISO files found yet. Add the folder that holds your ISO.");
                 }
+            });
+
+            ui.add_space(6.0);
+            ui.group(|ui| {
+                ui.label(egui::RichText::new("Disc key (optional)").strong());
+                let mut key_text = self.config.disc_key.clone().unwrap_or_default();
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut key_text)
+                        .password(true)
+                        .desired_width(400.0)
+                        .hint_text("32 hex digits, or path to a .dkey / key file"),
+                );
+                // Save as soon as the text changes, so a Launch click right
+                // after typing or pasting cannot use a stale config.
+                if resp.changed() {
+                    let t = key_text.trim();
+                    let new = if t.is_empty() { None } else { Some(t.to_string()) };
+                    if new != self.config.disc_key {
+                        self.config.disc_key = new;
+                        self.persist_config();
+                    }
+                }
+                ui.label(
+                    "Retail PS3 images store game data in encrypted sectors. With the disc key, PlayBox decrypts the image while reading (it opens RAGE packages and the SELF header; SELF segment decryption is not implemented). The key is saved only in the local settings file.",
+                );
             });
 
             ui.add_space(6.0);

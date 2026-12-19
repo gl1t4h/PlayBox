@@ -487,6 +487,39 @@ pub fn rpf3_archive(files: &[(&str, &[u8])]) -> Vec<u8> {
     build_rpf(b"RPF3", false, files)
 }
 
+/// Little-endian RPF2 archive whose table of contents is encrypted the way
+/// retail GTA IV archives store it: header encryption tag `0xffffffff` and
+/// the TOC block encrypted with the GTA IV RAGE cipher (16 chained
+/// AES-256-ECB operations per 16-byte block, public GTA IV key).
+pub fn rpf2_archive_le_encrypted_toc(tag: u32, files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = build_rpf(b"RPF2", true, files);
+    let toc_size = u32::from_le_bytes(out[4..8].try_into().unwrap()) as usize;
+    out[16..20].copy_from_slice(&tag.to_le_bytes());
+    crate::crypto::rage_encrypt(
+        &mut out[0x800..0x800 + toc_size],
+        &crate::rpf::GTA_IV_RAGE_KEY,
+    );
+    out
+}
+
+/// Encrypt one 2048-byte sector in place the way a retail PS3 ISO stores it:
+/// AES-128-CBC with `key` and IV = 12 zero bytes || big-endian sector number.
+pub fn encrypt_disc_sector(key: &[u8; 16], sector: u64, block: &mut [u8]) {
+    assert_eq!(block.len(), 2048);
+    let mut iv = [0u8; 16];
+    iv[12..16].copy_from_slice(&(sector as u32).to_be_bytes());
+    crate::crypto::Aes128::new(key).encrypt_cbc(&iv, block);
+}
+
+/// Encrypt the whole sectors `[start, end)` of an image in place with the
+/// disc-sector cipher.
+pub fn encrypt_disc_range(image: &mut [u8], key: &[u8; 16], start: u64, end: u64) {
+    for sector in start..end {
+        let o = sector as usize * 2048;
+        encrypt_disc_sector(key, sector, &mut image[o..o + 2048]);
+    }
+}
+
 // ----- CgBinaryProgram shader blobs -----------------------------------------
 
 fn put_be16(b: &mut [u8], o: usize, v: u16) {

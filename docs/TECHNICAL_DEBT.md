@@ -19,16 +19,19 @@ Honest ledger for the PS3 port. Updated continuously.
 - **Shaders inside `.rpf` packages**: `shaders.rs` does not read `.rpf`
   files yet, although the RPF parser (`rpf.rs`) exists; only `EBOOT.BIN` and
   loose files are scanned.
-- **SELF payload decryption / decompression**: out of scope for decryption;
-  zlib decompression of plaintext compressed segments is not implemented.
-- **RAGE RPF beyond plaintext parsing**: RPF2/RPF3 headers, tables of
-  contents, directory trees and uncompressed binary files are parsed
-  (`rpf.rs`), but compressed entries are not decompressed, RAGE resource
-  entries are not extracted, RPF3 name hashes are not resolved to real names,
-  and RPF0/RPF1/RPF4 and later versions are not supported. Encrypted tables
-  and files are not decrypted. The test disc's `.rpf` files start in the
-  encrypted disc sector range (decryption out of scope), so the parser is
-  validated with synthetic fixtures only.
+- **SELF segment decryption / decompression**: the SELF wrapper is parsed,
+  including the real GTA IV `EBOOT.BIN` wrapper after disc decryption, but
+  encrypted segments (AES-CTR with the metadata key table and loader key
+  sets) are not decrypted, and zlib decompression of plaintext compressed
+  segments is not implemented. The real `EBOOT.BIN` payload cannot be loaded.
+- **RAGE RPF beyond table/TOC decryption**: RPF2/RPF3 headers, tables of
+  contents (decrypted with the GTA IV RAGE cipher when tagged), directory
+  trees, uncompressed binary files and DEFLATE-compressed binary entries
+  (`inflate.rs`) are handled (`rpf.rs`). RAGE resource entries are not
+  extracted, RPF3 name hashes are not resolved to real names, archives with a
+  non-zero `FileDecryptionTag` are refused, and RPF0/RPF1/RPF4+ are not
+  supported. Disc-sector decryption uses a user-supplied per-disc key; the
+  key is not in the image.
 - **Audio, input, save data, networking**: not started.
 
 ## Parser limits and assumptions
@@ -50,6 +53,15 @@ Honest ledger for the PS3 port. Updated continuously.
 - ISO9660 fallback: ASCII names, multi-extent merging. No Rock Ridge, Joliet or
   El Torito support.
 - Path lookup is case-insensitive ASCII; `..` is rejected.
+- Disc-sector decryption (`DiscImage::open_with_key`): requires a 16-byte
+  disc key (32 hex digits or a 16-byte/32-hex key file). The key is checked
+  only indirectly (a wrong key gives wrong plaintext; the preflight and RPF
+  parser then fail loudly). The sector 0 region table must be valid when a
+  key is supplied. Decryption applies to whole 2048-byte sectors in encrypted
+  regions; reads that are not sector-aligned decrypt the whole sector and
+  return the requested slice. IV = 12 zero bytes || big-endian sector number
+  (confirmed on the GTA IV disc: decrypted RPF/SELF headers parse and extracted
+  files match plaintext files on the same disc).
 
 ### PARAM.SFO (`sfo.rs`)
 
@@ -72,9 +84,9 @@ Honest ledger for the PS3 port. Updated continuously.
 - Parses the plaintext wrapper only: SCE header, extended header, ELF header,
   program headers, segment-info table, and section headers when they fall
   inside the inspected prefix.
-- Does not decrypt or decompress payloads. Encrypted segments (key revision
-  other than `0x8000` and encryption field non-zero) and zlib-compressed
-  segments are reported as unsupported.
+- SELF segment decryption and decompression are not implemented. Encrypted
+  segments (key revision other than `0x8000` and encryption field non-zero)
+  and zlib-compressed segments are reported as unsupported.
 - The boot preflight reads the first 1 MiB of `EBOOT.BIN`. A real SELF whose
   section headers lie beyond 1 MiB gets a note and no section list; the ELF
   header, program headers and segment-info table are normally inside the first
@@ -240,42 +252,54 @@ Honest ledger for the PS3 port. Updated continuously.
   retried in the other order; a both-orders-plausible little-endian archive is
   covered by a test. Caps: `1..=16,777,216` entries and a table of contents up
   to 256 MiB.
-- Strict validation, not yet checked against a real plaintext RPF archive:
-  entry 0 is the root directory; every entry is reachable from the root
-  exactly once (no cycles, shared children, or orphan entries); directory
-  child ranges are inside the entry table; nesting depth is at most 64 levels
-  (bounds path building in `files()` on hostile archives); RPF2 names are
-  NUL-terminated UTF-8 without `/`, `\`, `.`, `..` or control characters;
-  uncompressed binary entries must have on-disk size equal to size; data
-  ranges must start after the table of contents and end inside the archive
-  size. One helper (`checked_data_range`) owns these range checks for both
-  `validate_extents` and `read`. Overlapping file ranges are not checked.
+- Strict validation (checked against synthic fixtures and all 38 retail GTA
+  IV packages): entry 0 is the root directory; every entry is reachable from
+  the root exactly once (no cycles, shared children, or orphan entries);
+  directory child ranges are inside the entry table; nesting depth is at most
+  64 levels (bounds path building in `files()` on hostile archives); RPF2
+  names are NUL-terminated UTF-8 without `/`, `\`, `.`, `..` or control
+  characters, except that the root directory may be named `/` (observed on
+  the GTA IV disc); uncompressed binary entries must have on-disk size equal
+  to size; data ranges must start after the table of contents and end inside
+  the archive size. One helper (`checked_data_range`) owns these range checks
+  for both `validate_extents` and `read`. Overlapping file ranges are not
+  checked.
 - Mask conflict: directory `entries_count` is read from the low 30 bits
   (Swage, `rage-rpf`); ThirteenAG FusionFix masks `0x0FFFFFFF` (28 bits). The
-  parser uses 30 bits; this is unresolved without a real plaintext archive.
-- `RpfArchive::parse` rejects an encrypted table of contents (header tag
-  non-zero). `RpfArchive::read` refuses archives with `FileDecryptionTag`
-  non-zero, compressed entries (`decompression is not implemented`) and
-  resource entries (`not extracted yet`); it returns slices of the loaded
-  buffer for uncompressed unencrypted binary entries only. Nothing is
-  decrypted or decompressed. `find` walks the tree directly (no full path
-  list allocation).
+  parser uses 30 bits; retail GTA IV archives with small counts parse with it,
+  but no archive on the disc has a directory count above `0x0FFFFFFF`, so the
+  conflict is not settled by them.
+- Table of contents encryption: a non-zero header tag (retail GTA IV archives:
+  `0xffffffff`) makes `RpfArchive::parse` decrypt the `toc_size` bytes at
+  `0x800` with the GTA IV RAGE cipher (16 chained AES-256-ECB operations per
+  16-byte block, public GTA IV key, trailing partial block untouched).
+  Verified against all 38 GTA IV packages and by extracting files.
+- `RpfArchive::read` refuses archives with `FileDecryptionTag` non-zero, RAGE
+  resource entries (`not extracted yet`) and deflate data that is malformed or
+  does not inflate to exactly the entry's uncompressed size. Uncompressed
+  binary entries return the stored bytes; compressed binary entries are
+  inflated (`inflate.rs`: raw DEFLATE, or zlib if a valid zlib header is
+  present; bounded by the expected size). `find` walks the tree directly (no
+  full path list allocation).
 - `RpfArchive::from_disc` is the one disc loader, used by the boot preflight
   and `ps3-inspect --rpf`: read a 64 KiB prefix, reject data without an `RPF`
   + digit magic (size, first bytes, entropy), refuse `FileDecryptionTag`
   non-zero, refuse tables over 64 MiB, refuse tables that extend past the
   file, re-read up to the TOC end when it is larger than the prefix, parse
-  and validate extents against the file size. `parse(&[u8])` copies its
-  input; a disc-loaded archive keeps only the prefix or TOC bytes, so `read`
-  on it fails with "extends past the available ... bytes" for file data
-  beyond that buffer.
-- Tests (synthetic RPF2/RPF3 archives from `test_support.rs`): 17 unit tests
-  in `rpf.rs` (big-endian, little-endian, both-orders-plausible, RPF3 hashes,
-  encrypted tags, compressed/resource entries, malformed trees/names/ranges,
-  depth limit) and 5 `boot.rs` tests (plaintext OK, encrypted TOC and file
-  tag, malformed header, 5000-entry TOC re-read, truncated and oversized
-  tables). `ps3-inspect --rpf` is checked on the GTA IV ISO failure path only
-  (the success path shares `from_disc` with the preflight tests).
+  (decrypting a tagged TOC) and validate extents against the file size.
+  `parse(&[u8])` copies its input; a disc-loaded archive keeps only the
+  prefix or TOC bytes, so `read` on it fails with "extends past the available
+  ... bytes" for file data beyond that buffer. `ps3-inspect --rpf-extract`
+  therefore reads the whole package (up to 1 GiB) before extracting.
+- Tests (synthetic RPF2/RPF3 archives from `test_support.rs`, plus the GTA IV
+  retail disc for the preflight and `ps3-inspect`): `rpf.rs` unit tests cover
+  big-endian, little-endian, both-orders-plausible, RAGE-encrypted TOC, root
+  named `/`, RPF3 hashes, `FileDecryptionTag`, compressed entries (raw
+  DEFLATE, zlib, wrong size, corrupt), resource entries, malformed
+  trees/names/ranges, depth limit. `boot.rs` tests cover plaintext OK, file
+  encryption tag and corrupt TOC, malformed header, 5000-entry TOC re-read,
+  truncated and oversized tables, and an encrypted synthetic ISO read with and
+  without a disc key (and with a wrong key).
 
 ### Boot preflight (`boot.rs`)
 
@@ -289,15 +313,19 @@ Honest ledger for the PS3 port. Updated continuously.
   non-zero malformed table. The preflight reports a `disc encryption` step:
   `Ok` with the ranges (printed `[start, end)`, so the last region ends at
   `total_sectors`), `Skipped` when absent, `Failed` with the parse error when
-  malformed. When a `.rpf` package or `EBOOT.BIN` starts in an encrypted range,
-  the failure message names the range. Diagnostic only: nothing is decrypted.
+  malformed. With a disc key the step says the key was supplied and encrypted
+  sectors are decrypted; without one, packages or `EBOOT.BIN` starting in an
+  encrypted range keep the range in the failure message and name `--dkey` as
+  the way to supply the key; with a key applied the message says the sectors
+  were read with the supplied key but the data still has no plaintext header
+  (wrong key or another layer).
 - The `RAGE packages` step uses the RPF parser's disc loader
-  (`RpfArchive::from_disc` in `rpf.rs`): the header, table of contents and
-  tree are parsed, data extents are checked against the file size, and the
-  step reports version, entry count and file counts. Encrypted tables/files, compressed entries,
-  malformed headers/trees and data without an `RPF` + digit magic fail with
-  the reason; when every package starts in an encrypted disc range, the
-  failure message adds the sector-range note.
+  (`RpfArchive::from_disc` in `rpf.rs`): the header, table of contents (RAGE
+  TOC decryption when tagged) and tree are parsed, data extents are checked
+  against the file size, and the step reports version, entry count and file
+  counts. Encrypted file payloads, malformed headers/trees, truncated or
+  oversized TOCs and data without an `RPF` + digit magic fail with the
+  reason. On the GTA IV disc with the disc key all 38 packages are Ok.
 - The "execution backend" step is Ok for a plain ELF or plaintext SELF
   `ET_EXEC` and fails for `ET_DYN`/PRX modules or unreadable executables. It
   does not check PRX/NID imports: a real title still stops at its first
@@ -305,16 +333,21 @@ Honest ledger for the PS3 port. Updated continuously.
 
 ### Launcher (`tombox-launcher`)
 
-- `playbox-launcher` saves the game folder, selected ISO and the
-  "compile shaders on launch" flag in `%APPDATA%\PlayBox\launcher.conf`.
-  Folder scanning reads only direct-child `.iso` files, not subfolders.
+- `playbox-launcher` saves the game folder, selected ISO, the "compile
+  shaders on launch" flag and the optional disc key in
+  `%APPDATA%\PlayBox\launcher.conf` (local user configuration; the key is
+  never committed). Folder scanning reads only direct-child `.iso` files, not
+  subfolders. `--launch ... --dkey <spec>` overrides the saved key; without
+  `--dkey`, headless `--launch` uses the key saved in `launcher.conf`. An
+  invalid key stops the launch with `InvalidDiscKey`. The GUI Disc key field
+  (masked, saved on every change) was added but not clicked/viewed.
 - "Compile Shaders Now" and "compile shaders on launch" call
   `tombox_ps3::shaders::precompile` with `%LOCALAPPDATA%\PlayBox\shader-cache`
   and log the found/compiled counts, cache files and manifest. A disc with no
-  CgBinaryProgram shader (like the encrypted test disc), `.rpf`-only shaders or
+  CgBinaryProgram shader (like the test disc), `.rpf`-only shaders or
   any untranslatable shader fails loudly; with "compile shaders on launch" on,
   a failed shader step stops the launch.
-- "Launch Game" runs `tombox_ps3::boot::preflight` and shows its steps and
+-   "Launch Game" runs `tombox_ps3::boot::preflight_with_key` and shows its steps and
   blockers. When the preflight passes it calls `tombox_ps3::run_disc` with the
   50,000,000-instruction limit, logs `[tty]` lines, instruction count and
   `GameExited { code, steps }` or `RunLimitReached { steps }`, or
@@ -367,13 +400,17 @@ all 38 `.rpf` files (3 top-level plus 35 under `ps3/audio/sfx/`) and the
 `.img`/`.bik` files start in that range. Their data is high-entropy and has no
 plaintext SELF, ELF or RPF header. Retail `EBOOT.BIN` is also a SELF container
 with encrypted segments, and PS3 RPF payloads are RAGE-encrypted. The disc key
-is not in the image, and decryption is out of scope (no console-security
-circumvention or package decryption). The SELF/ELF/RPF paths therefore have
-only synthetic-fixture coverage, not real-game coverage; GTA IV cannot run
-from this image under the project rules, and the port also lacks SPU, PRX/NID
-and RSX GPU emulation. The PPE interpreter is tested with the hand-built
-fixture `crates/tombox-ps3/tests/fixtures/ppc64-sum.elf`, not with real PS3
-game code.
+is not in the image; with the public BLUS30127 disc key supplied via `--dkey`
+the disc sectors decrypt, all 38 `.rpf` packages parse (RAGE TOCs decrypted,
+compressed files inflate; extracted compressed `gta4ps3.png` equals the disc's
+plaintext `ICON0.PNG`) and the `EBOOT.BIN` SELF wrapper is parsed. The SELF
+segment payloads remain encrypted (SELF segment decryption not implemented),
+so the real ELF payload still cannot be executed; the PPE interpreter is
+tested with the hand-built fixture
+`crates/tombox-ps3/tests/fixtures/ppc64-sum.elf`, not with real PS3 game code.
+GTA IV also still needs SPU, PRX/NID and RSX GPU emulation. Rule 4 allows
+decryption for local use; decrypted game files must not be committed or
+published in the repository.
 
 ## Legacy Xbox code
 

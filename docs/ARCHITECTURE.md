@@ -62,26 +62,42 @@ D3D12.x wrapper and RDNA2 shader translator are not reused by the PS3 path.
   metadata file size map through the metadata file extents; blocks at or above
   it map directly to the physical partition.
 - Sector 0 disc encryption region table (`DiscRegions`): count, boundaries and
-  encrypted/unencrypted sector ranges; `read_raw_sector` reads raw sectors.
-  Diagnostic only: the reader never decrypts anything.
+  encrypted/unencrypted sector ranges.
+- Disc-sector decryption (`crypto.rs`, `DiscKey`, `DiscImage::open_with_key`):
+  with a supplied 16-byte per-disc key (32 hex digits or key file), every read
+  decrypts the 2048-byte sectors that sector 0 marks as encrypted
+  (AES-128-CBC, IV = 12 zero bytes || big-endian sector number, chaining reset
+  per sector). Without a key the image is read as stored. The key is not in the
+  image and is never committed.
 
 ### 2. Executable and package layer — parsers implemented
 
 - `sfo.rs`: `PARAM.SFO` (title, title ID, version, bootable flag, ...).
 - `elf.rs`: ELF64 big-endian `EM_PPC64` header, program headers, section
   headers and section names.
-- `self_file.rs`: plaintext SELF wrapper (SCE header, extended header, embedded
-  ELF header, program headers, segment-info table). Encrypted or compressed
-  payloads are reported, never decrypted.
-- `rpf.rs`: RAGE package (RPF2/RPF3) archives: plaintext header (magic, TOC
-  size, entry count, header/file decryption tags), table of contents at
-  `0x800`, RPF2 name table or RPF3 name hashes, directory tree validation (one
-  tree from root entry 0, no cycles or shared children), data extent checks
-  against the archive size and reads of uncompressed unencrypted binary files.
-  Big-endian (PS3) and little-endian (PC) header fields. Encrypted tables or
-  file contents, compressed entries, RAGE resource entries and malformed
-  packages fail loudly; nothing is decrypted or decompressed. Not yet: entry
-  decompression, resource extraction, RPF3 hash-to-name lookup, RPF4+.
+- `self_file.rs`: SELF wrapper (SCE header, extended header, embedded ELF
+  header, program headers, segment-info table). Encrypted or compressed SELF
+  segments are reported as unsupported; segment decryption and zlib
+  decompression of SELF payloads are not implemented yet.
+- `crypto.rs`: zero-dependency AES-128/AES-256 (FIPS-197), CBC mode, and the
+  GTA IV RAGE block cipher (16 chained AES-256-ECB operations per 16-byte
+  block). Checked against FIPS-197 and NIST SP 800-38A vectors.
+- `inflate.rs`: zero-dependency DEFLATE decoder (stored, fixed and dynamic
+  Huffman blocks) plus zlib wrapper/Adler-32 check, bounded by the expected
+  output size.
+- `rpf.rs`: RAGE package (RPF2/RPF3) archives: header (magic, TOC size, entry
+  count, header/file decryption tags), table of contents at `0x800`, RPF2 name
+  table or RPF3 name hashes, directory tree validation (one tree from root
+  entry 0, no cycles, depth limit 64, root may be named `/`), data extent
+  checks against the archive size, and file reads. Big-endian (PS3) and
+  little-endian (PC) header fields with a retry in the other order when both
+  look plausible. A non-zero header decryption tag (retail GTA IV: `0xffffffff`)
+  makes the parser decrypt the TOC with the public GTA IV RAGE key. Binary
+  entries are returned as stored or inflated (raw DEFLATE or zlib) with the
+  decompressed size checked against the entry size. Archives with
+  `FileDecryptionTag` non-zero, RAGE resource entries, RPF0/1/4+ and malformed
+  packages fail loudly. Not yet: resource extraction, RPF3 hash-to-name lookup,
+  file-payload decryption for `FileDecryptionTag` archives, RPF4+.
 - Not yet: PRX module info, NID import/export tables, relocation tables.
 
 ### 3. Boot preflight — implemented
@@ -92,15 +108,20 @@ D3D12.x wrapper and RDNA2 shader translator are not reused by the PS3 path.
 2. Check `PS3_DISC.SFB`.
 3. Parse `PS3_GAME/PARAM.SFO`.
 4. Read the sector 0 disc encryption region table and report the encrypted and
-   unencrypted sector ranges: `Ok` when present, `Skipped` when sector 0 has a
-   zero region count, `Failed` with the parse error when a non-zero table is
-   malformed (diagnostic only; nothing is decrypted).
+   unencrypted sector ranges plus whether a disc key was supplied and applied:
+   `Ok` when present, `Skipped` when sector 0 has a zero region count, `Failed`
+   with the parse error when a non-zero table is malformed. With a disc key,
+   the preflight opens the image with `DiscImage::open_with_key`, so all later
+   reads of encrypted sectors are decrypted.
 5. Parse the `.rpf` packages in `PS3_GAME/USRDIR` with the RPF2/RPF3 parser
-   (header, table of contents, tree, data extents); encrypted or malformed
-   packages fail with the reason, and if the packages start in an encrypted
-   disc range the failure message says so.
+   (header, table of contents with GTA IV RAGE decryption, tree, data
+   extents); encrypted or malformed packages fail with the reason, and if the
+   packages start in an encrypted disc range the failure message says whether
+   a key was applied.
 6. Identify `PS3_GAME/USRDIR/EBOOT.BIN` (SELF, ELF or unknown payload); if it
-   starts in an encrypted range, the failure message names the range.
+   starts in an encrypted range, the failure message names the range and
+   whether a key was applied. A readable SELF with encrypted segments fails
+   loudly (`SELF segment decryption is not implemented`).
 7. Check the executable for the execution backend: a plain ELF or plaintext
    SELF `ET_EXEC` is Ok; `ET_DYN`/PRX modules and unreadable executables fail
    loudly with the reason.
@@ -223,7 +244,7 @@ Window, input, audio, storage and timing behind host-agnostic interfaces.
   the "compile shaders on launch" option and writes the GLSL cache and
   manifest to `%LOCALAPPDATA%\PlayBox\shader-cache`; a shader step that fails
   stops the launch and shows the error;
-- calls `tombox_ps3::boot::preflight` on launch and shows its real steps and
+- calls `tombox_ps3::boot::preflight_with_key` on launch (with the saved or `--dkey` disc key) and shows its real steps and
   blockers; when the preflight passes it calls `tombox_ps3::run_disc` (50
   million instruction limit) and logs TTY output, instruction count and
   `GameExited { code, steps }` or `RunLimitReached { steps }`, or
@@ -250,7 +271,7 @@ Window, input, audio, storage and timing behind host-agnostic interfaces.
 ## Data flow to "first frame" (target path)
 
 1. Open the disc image and read `PARAM.SFO`. — done
-2. Locate and parse `EBOOT.BIN` (SELF or ELF) and the RPF2/RPF3 packages. — parsers done for plaintext data; the test disc payload is in the encrypted disc sector range (decryption out of scope), so the RPF parser is validated with synthetic archives only
+2. Locate and parse `EBOOT.BIN` (SELF or ELF) and the RPF2/RPF3 packages. — done for plain data and, with the disc key, for the retail test disc: disc sectors are decrypted on read, all 38 `.rpf` packages parse (RAGE TOC decrypted, compressed files inflate) and the `EBOOT.BIN` SELF wrapper is read; SELF segment decryption is the remaining blocker
 3. Load the ELF segments and PRX dependencies. — plain ELF64 ET_EXEC loading done; PRX dependencies not started
 4. Start the Cell PPE at the entry point with the LV2 environment. — PPE interpreter, ET_EXEC/SELF entry, LV2 syscall subset and EBOOT.BIN run (single thread) done
 5. Serve syscalls and PRX imports from HLE libraries. — LV2 subset done; PRX/NID HLE not started

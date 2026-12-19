@@ -2,15 +2,15 @@
 //! and RAGE packages.
 //!
 //! Usage:
-//!   ps3-inspect <image.iso> [--tree] [--sfo] [--eboot] [--all] [--depth N] [--file <path>] [--rpf <path>]
+//!   ps3-inspect <image.iso> [--tree] [--sfo] [--eboot] [--all] [--depth N] [--file <path>] [--rpf <path>] [--extract <path> <out>] [--dkey <spec>]
 
 use std::process::ExitCode;
 use tombox_ps3::{
-    entropy, DiscImage, ElfFile, ParamSfo, RpfArchive, RpfEntryKind, SelfFile, SfoValue,
+    entropy, DiscImage, DiscKey, ElfFile, ParamSfo, RpfArchive, RpfEntryKind, SelfFile, SfoValue,
 };
 
 fn print_help() {
-    println!("ps3-inspect <image.iso> [--tree] [--sfo] [--eboot] [--all] [--depth N] [--file <path>] [--rpf <path>]");
+    println!("ps3-inspect <image.iso> [--tree] [--sfo] [--eboot] [--all] [--depth N] [--file <path>] [--rpf <path>] [--extract <path> <out>] [--dkey <spec>]");
     println!("  --tree        list the filesystem tree (default depth 6)");
     println!("  --sfo         print every PARAM.SFO entry");
     println!("  --eboot       inspect PS3_GAME/USRDIR/EBOOT.BIN (SELF or ELF)");
@@ -18,6 +18,10 @@ fn print_help() {
     println!("  --depth N     maximum tree depth");
     println!("  --file <path> print file size and extents");
     println!("  --rpf <path>  parse an RPF2/RPF3 package on the disc and list its files");
+    println!("  --rpf-extract <rpf-path> <inner-path> <out>");
+    println!("                write a file from an RPF2/RPF3 package (decompressed if needed) to <out>");
+    println!("  --extract <path> <out>  write a (decrypted) file from the disc to <out>");
+    println!("  --dkey <spec> decrypt encrypted disc sectors: 32 hex digits or a key file");
 }
 
 fn main() -> ExitCode {
@@ -30,6 +34,9 @@ fn main() -> ExitCode {
     let mut depth = 6usize;
     let mut file_path: Option<String> = None;
     let mut rpf_path: Option<String> = None;
+    let mut extract: Option<(String, String)> = None;
+    let mut rpf_extract: Option<(String, String, String)> = None;
+    let mut dkey: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -48,6 +55,45 @@ fn main() -> ExitCode {
             "--rpf" => {
                 i += 1;
                 rpf_path = args.get(i).cloned();
+            }
+            "--rpf-extract" => {
+                let rpf = args.get(i + 1).cloned();
+                let inner = args.get(i + 2).cloned();
+                let out = args.get(i + 3).cloned();
+                match (rpf, inner, out) {
+                    (Some(r), Some(n), Some(o)) => {
+                        rpf_extract = Some((r, n, o));
+                        i += 3;
+                    }
+                    _ => {
+                        eprintln!("--rpf-extract needs <rpf-path> <inner-path> <out-file>");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--extract" => {
+                let src = args.get(i + 1).cloned();
+                let out = args.get(i + 2).cloned();
+                match (src, out) {
+                    (Some(s), Some(o)) => {
+                        extract = Some((s, o));
+                        i += 2;
+                    }
+                    _ => {
+                        eprintln!("--extract needs <disc-path> and <out-file>");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--dkey" => {
+                i += 1;
+                match args.get(i) {
+                    Some(spec) => dkey = Some(spec.clone()),
+                    None => {
+                        eprintln!("--dkey needs 32 hex digits or a key file path");
+                        return ExitCode::from(2);
+                    }
+                }
             }
             "-h" | "--help" => {
                 print_help();
@@ -70,7 +116,17 @@ fn main() -> ExitCode {
         sfo_flag = true;
         eboot_flag = true;
     }
-    let mut disc = match DiscImage::open(std::path::Path::new(&image)) {
+    let key = match dkey {
+        Some(spec) => match DiscKey::parse_spec(&spec) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                eprintln!("invalid disc key: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let mut disc = match DiscImage::open_with_key(std::path::Path::new(&image), key.as_ref()) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{image}: {e}");
@@ -78,11 +134,37 @@ fn main() -> ExitCode {
         }
     };
     println!(
-        "{image}: {} filesystem, volume \"{}\", {} bytes",
+        "{image}: {} filesystem, volume \"{}\", {} bytes{}",
         disc.fs_kind().name(),
         disc.volume_id(),
-        disc.image_size()
+        disc.image_size(),
+        if disc.has_disc_key() {
+            " (disc key supplied: encrypted sectors are read decrypted)"
+        } else {
+            ""
+        }
     );
+    let key_hint = if disc.has_disc_key() {
+        " (a disc key was supplied; it may not match this disc)"
+    } else {
+        ""
+    };
+
+    if let Some((src, out)) = &extract {
+        match disc.read_file(src, 1 << 30) {
+            Ok(bytes) => {
+                if let Err(e) = std::fs::write(out, &bytes) {
+                    eprintln!("{src}: cannot write {out}: {e}");
+                    return ExitCode::FAILURE;
+                }
+                println!("{src}: wrote {} bytes to {out}", bytes.len());
+            }
+            Err(e) => {
+                eprintln!("{src}: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     if let Some(fp) = &file_path {
         match disc.stat(fp) {
@@ -106,11 +188,36 @@ fn main() -> ExitCode {
         }
     }
 
+    if let Some((rp, inner, out)) = &rpf_extract {
+        // Read the whole package (up to 1 GiB) so entry data beyond the
+        // table-of-contents buffer can be extracted too.
+        let result = disc.read_file(rp, 1 << 30).and_then(|pkg| {
+            let archive = RpfArchive::parse_full(pkg)?;
+            let idx = archive
+                .find(inner)
+                .ok_or_else(|| tombox_ps3::Error::Format(format!("no file {inner:?} in {rp}")))?;
+            archive.read(archive.entry(idx).unwrap())
+        });
+        match result {
+            Ok(bytes) => {
+                if let Err(e) = std::fs::write(out, &bytes) {
+                    eprintln!("{rp}:{inner}: cannot write {out}: {e}");
+                    return ExitCode::FAILURE;
+                }
+                println!("{rp}:{inner}: wrote {} bytes to {out}", bytes.len());
+            }
+            Err(e) => {
+                eprintln!("{rp}:{inner}: {e}{key_hint}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     if let Some(rp) = &rpf_path {
         match RpfArchive::from_disc(&mut disc, rp) {
             Ok(archive) => {
                 let files = archive.files();
-                println!("RPF: {}", archive.header().describe());
+                println!("RPF: {}", archive.describe());
                 println!(
                     "  {} entries, {} file(s):",
                     archive.entries().len(),
@@ -146,7 +253,7 @@ fn main() -> ExitCode {
                 }
             }
             Err(e) => {
-                eprintln!("{rp}: {e}");
+                eprintln!("{rp}: {e}{key_hint}");
                 return ExitCode::FAILURE;
             }
         }
@@ -337,7 +444,14 @@ fn main() -> ExitCode {
         }
     }
 
-    if !tree && !sfo_flag && !eboot_flag && file_path.is_none() && rpf_path.is_none() {
+    if !tree
+        && !sfo_flag
+        && !eboot_flag
+        && file_path.is_none()
+        && rpf_path.is_none()
+        && extract.is_none()
+        && rpf_extract.is_none()
+    {
         match disc
             .read_file("PS3_GAME/PARAM.SFO", 1 << 20)
             .and_then(|b| ParamSfo::parse(&b))

@@ -3,13 +3,16 @@
 //! TomBox's Xbox Series X|S runtime runs native x86-64 game code. A PS3 does
 //! not: its Cell PPE is 64-bit big-endian PowerPC (`EM_PPC64`), its SPUs are a
 //! separate ISA, and its GPU is the RSX. This crate starts the PS3 port at the
-//! boundary that can be established from evidence without emulation or
-//! circumvention:
+//! boundary that can be established from evidence:
 //!
-//! * [`disc`] — read PS3 disc images (UDF 2.50 hybrid, ISO9660 fallback).
+//! * [`crypto`] — AES-128/256, CBC and the GTA IV RAGE block cipher
+//!   (zero dependencies, FIPS-197 / NIST test vectors).
+//! * [`disc`] — read PS3 disc images (UDF 2.50 hybrid, ISO9660 fallback) and
+//!   decrypt encrypted disc sectors with a supplied per-disc key.
 //! * [`sfo`] — parse `PARAM.SFO`.
 //! * [`elf`] — parse ELF64 big-endian PowerPC64 executables.
-//! * [`self_file`] — parse the plaintext PS3 SELF wrapper (no decryption).
+//! * [`self_file`] — parse the PS3 SELF wrapper (payload decryption is not
+//!   implemented yet).
 //! * [`boot`] — fail-loud boot preflight: name the missing platform layer
 //!   instead of pretending a game can run.
 //! * [`ppc`] — Cell PPE interpreter (64-bit big-endian PowerPC) for plain
@@ -22,13 +25,14 @@
 //!   GLSL 330 translator for the documented opcode subset.
 //! * [`shaders`] — RSX shader precompilation: scan a disc for CgBinaryProgram
 //!   blobs, translate them and write a GLSL shader cache.
-//! * [`rpf`] — RAGE package (RPF2/RPF3) archive parser: plaintext header,
-//!   table of contents, directory tree and uncompressed binary files. No
-//!   decryption or decompression.
+//! * [`rpf`] — RAGE package (RPF2/RPF3) archive parser and reader: header,
+//!   table of contents (GTA IV RAGE-decrypted when tagged), directory tree,
+//!   binary files including raw-deflate compressed entries.
 //!
 //! Every parser is bounds-checked and zero-dependency.
 
 pub mod boot;
+pub mod crypto;
 pub mod disc;
 pub mod elf;
 pub mod exec;
@@ -38,12 +42,13 @@ pub mod rpf;
 pub mod rsx;
 pub mod self_file;
 pub mod shaders;
+mod inflate;
 mod sha256;
 #[cfg(test)]
 mod test_support;
 pub mod sfo;
 
-pub use disc::{DiscImage, Entry, Extent, FileInfo, FsKind};
+pub use disc::{DiscImage, DiscKey, DiscRegions, Entry, Extent, FileInfo, FsKind};
 pub use elf::{ElfFile, ElfHeader, ProgramHeader, SectionHeader};
 pub use exec::{run_bytes, run_disc, RunReport, RunStop};
 pub use lv2::Lv2;

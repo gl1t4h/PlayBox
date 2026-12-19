@@ -3,7 +3,13 @@
 //! PS3 game discs are hybrid ISO9660 + UDF images. The UDF filesystem is the
 //! authoritative one: it uses a Metadata Partition (UDF 2.50) whose virtual
 //! blocks map either through the metadata file or directly to the physical
-//! partition. This module reads structure only; it never decrypts anything.
+//! partition.
+//!
+//! Retail PS3 images store some sector ranges encrypted (AES-128-CBC per
+//! 2048-byte sector, IV = sector number, 16-byte per-disc key from a `.dkey`
+//! file). When a [`DiscKey`] is supplied to [`DiscImage::open_with_key`],
+//! file reads decrypt the sectors that sector 0 marks as encrypted; without
+//! a key the image is read as stored.
 //!
 //! Observed layout on the GTA IV PS3 disc (`BLUS30127`):
 //! * Anchor Volume Descriptor Pointer at sector 256.
@@ -20,7 +26,9 @@
 //! All reads are bounds-checked against the image size. Directory and file
 //! sizes found in the image are capped before allocation.
 
+use crate::crypto::Aes128;
 use crate::{Error, Result};
+use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -116,10 +124,11 @@ fn decode_osta(b: &[u8]) -> String {
 struct Reader {
     file: File,
     size: u64,
+    crypto: Option<DiscCrypto>,
 }
 
 impl Reader {
-    fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+    fn raw_read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -138,11 +147,159 @@ impl Reader {
         Ok(buf)
     }
 
+    /// Read `len` bytes at `offset`. With a disc key, every 2048-byte sector
+    /// in the read range that sector 0 marks as encrypted is decrypted
+    /// (AES-128-CBC, IV = big-endian sector number) before the requested
+    /// slice is returned.
+    fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| Error::Format("read offset overflow".into()))?;
+        if end > self.size {
+            return Err(Error::Format(format!(
+                "read past end of image: {offset:#x}+{len:#x} > {:#x}",
+                self.size
+            )));
+        }
+        let mut buf = self.raw_read_at(offset, len)?;
+        if len == 0 {
+            return Ok(buf);
+        }
+        let Some(crypto) = &self.crypto else {
+            return Ok(buf);
+        };
+        let first = offset / SECTOR;
+        let last = (end - 1) / SECTOR;
+        for sector in first..=last {
+            if !crypto.regions.is_encrypted(sector) {
+                continue;
+            }
+            let sec_off = sector * SECTOR;
+            let from = offset.max(sec_off);
+            let to = end.min(sec_off + SECTOR);
+            let mut full = [0u8; SECTOR as usize];
+            if from == sec_off && to == sec_off + SECTOR {
+                let rel = (sec_off - offset) as usize;
+                full.copy_from_slice(&buf[rel..rel + SECTOR as usize]);
+            } else {
+                self.file.seek(SeekFrom::Start(sec_off))?;
+                self.file.read_exact(&mut full)?;
+            }
+            crypto.decrypt_sector(sector, &mut full);
+            let a = (from - sec_off) as usize;
+            let b = (to - sec_off) as usize;
+            let rel = (from - offset) as usize;
+            buf[rel..rel + (b - a)].copy_from_slice(&full[a..b]);
+        }
+        Ok(buf)
+    }
+
     fn read_sector(&mut self, sector: u64) -> Result<Vec<u8>> {
         let off = sector
             .checked_mul(SECTOR)
             .ok_or_else(|| Error::Format("sector offset overflow".into()))?;
         self.read_at(off, SECTOR as usize)
+    }
+}
+
+/// PS3 per-disc key (16 bytes) for encrypted disc sectors.
+///
+/// The key is not in the ISO image. It comes from outside the image: a
+/// Redump `.dkey` file (32 hexadecimal digits), a raw 16-byte key file, or
+/// the same key given directly on the command line. `Debug` never prints the
+/// key bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DiscKey {
+    bytes: [u8; 16],
+}
+
+impl fmt::Debug for DiscKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DiscKey([redacted])")
+    }
+}
+
+impl DiscKey {
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        DiscKey { bytes }
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.bytes
+    }
+
+    /// Parse 32 hexadecimal digits (surrounding whitespace and an optional
+    /// `0x` prefix are accepted).
+    pub fn parse_hex(text: &str) -> Result<Self> {
+        let t = text.trim();
+        let t = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+        if t.len() != 32 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Format(format!(
+                "disc key must be 32 hexadecimal digits (16 bytes); got {} character(s)",
+                text.trim().len()
+            )));
+        }
+        let mut bytes = [0u8; 16];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&t[2 * i..2 * i + 2], 16)
+                .map_err(|_| Error::Format("disc key is not hexadecimal".into()))?;
+        }
+        Ok(DiscKey { bytes })
+    }
+
+    /// Load a key from a file: 16 raw bytes or 32 hexadecimal digits with
+    /// optional surrounding whitespace.
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let raw = std::fs::read(path).map_err(|e| {
+            Error::Format(format!("cannot read disc key file {}: {e}", path.display()))
+        })?;
+        if raw.len() == 16 {
+            let mut bytes = [0u8; 16];
+            bytes.copy_from_slice(&raw);
+            return Ok(DiscKey { bytes });
+        }
+        if let Ok(text) = std::str::from_utf8(&raw) {
+            if text.trim().len() == 32 {
+                return Self::parse_hex(text);
+            }
+        }
+        Err(Error::Format(format!(
+            "disc key file {} is {} bytes; expected 16 raw bytes or 32 hexadecimal digits",
+            path.display(),
+            raw.len()
+        )))
+    }
+
+    /// Parse a command-line key spec: 32 hexadecimal digits, or a path to a
+    /// key file.
+    pub fn parse_spec(spec: &str) -> Result<Self> {
+        let t = spec.trim();
+        let is_hex = {
+            let h = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+            h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit())
+        };
+        if is_hex {
+            Self::parse_hex(t)
+        } else {
+            Self::from_file(Path::new(t))
+        }
+    }
+}
+
+/// Expanded disc key plus the encrypted-sector map used to decrypt reads.
+#[derive(Clone)]
+struct DiscCrypto {
+    aes: Aes128,
+    regions: DiscRegions,
+}
+
+impl DiscCrypto {
+    /// Decrypt one 2048-byte sector in place (AES-128-CBC, IV = 12 zero bytes
+    /// || big-endian sector number).
+    fn decrypt_sector(&self, sector: u64, block: &mut [u8; SECTOR as usize]) {
+        let mut iv = [0u8; 16];
+        iv[12..16].copy_from_slice(&(sector as u32).to_be_bytes());
+        self.aes.decrypt_cbc(&iv, block);
     }
 }
 
@@ -192,7 +349,8 @@ pub struct FileInfo {
 /// `[0, b0)`, encrypted `[b0, b1)`, unencrypted `[b1, b2)`, and so on. The
 /// final boundary is the last sector index of the image (inclusive), as in the
 /// documented layout (psdevwiki "Bluray disc"). Retail PS3 discs keep the
-/// game data in the encrypted regions; the per-disc key is not in the image.
+/// game data in the encrypted regions; the per-disc key is not in the image
+/// and must be supplied as a [`DiscKey`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscRegions {
     bounds: Vec<u64>,
@@ -923,10 +1081,39 @@ fn path_parts(path: &str) -> Result<Vec<&str>> {
 }
 
 impl DiscImage {
+    /// Open a disc image with no disc key: encrypted sectors are read as
+    /// stored.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_key(path, None)
+    }
+
+    /// Open a disc image. With a disc key, sector 0's region table is parsed
+    /// (a malformed table fails here) and every later read decrypts sectors
+    /// that lie in an encrypted region. An image with no encrypted regions
+    /// (plain or already decrypted) needs no key.
+    pub fn open_with_key(path: &Path, key: Option<&DiscKey>) -> Result<Self> {
         let file = File::open(path)?;
         let size = file.metadata()?.len();
-        let mut reader = Reader { file, size };
+        let mut reader = Reader {
+            file,
+            size,
+            crypto: None,
+        };
+        if let Some(key) = key {
+            let sector0 = reader.raw_read_at(0, SECTOR as usize)?;
+            let total_sectors = size / SECTOR;
+            let regions = DiscRegions::parse_opt(&sector0, total_sectors).map_err(|e| {
+                Error::Format(format!(
+                    "cannot decrypt with a disc key: sector 0 disc region table is invalid: {e}"
+                ))
+            })?;
+            if let Some(regions) = regions {
+                reader.crypto = Some(DiscCrypto {
+                    aes: Aes128::new(key.as_bytes()),
+                    regions,
+                });
+            }
+        }
         let iso_pvd = if size >= 17 * SECTOR {
             reader
                 .read_sector(16)
@@ -986,7 +1173,14 @@ impl DiscImage {
         self.reader.size
     }
 
-    /// Read one raw 2048-byte sector from the image, without filesystem mapping.
+    /// True when a disc key is active and reads decrypt the encrypted sector
+    /// regions of the image.
+    pub fn has_disc_key(&self) -> bool {
+        self.reader.crypto.is_some()
+    }
+
+    /// Read one 2048-byte sector from the image, without filesystem mapping.
+    /// Encrypted sectors are decrypted when a disc key is active.
     pub fn read_raw_sector(&mut self, sector: u64) -> Result<Vec<u8>> {
         self.reader.read_sector(sector)
     }
@@ -1555,5 +1749,127 @@ mod tests {
         bad[20..24].copy_from_slice(&0x10u32.to_be_bytes());
         let err = DiscRegions::parse_opt(&bad, 5_511_264).unwrap_err().to_string();
         assert!(err.contains("not after the previous boundary"), "{err}");
+    }
+
+    #[test]
+    fn disc_key_parses_hex_and_key_files() {
+        let k = DiscKey::parse_hex("80004375bd894862186281ca9305c377").unwrap();
+        assert_eq!(
+            k.as_bytes(),
+            &[0x80, 0x00, 0x43, 0x75, 0xbd, 0x89, 0x48, 0x62, 0x18, 0x62, 0x81, 0xca, 0x93, 0x05, 0xc3, 0x77]
+        );
+        assert_eq!(
+            DiscKey::parse_hex("  0x80004375BD894862186281CA9305C377\n").unwrap(),
+            k
+        );
+        // Debug output never shows the key bytes.
+        let dbg = format!("{k:?}");
+        assert_eq!(dbg, "DiscKey([redacted])");
+        assert!(!dbg.contains("8000"));
+        // Wrong length or non-hex characters.
+        assert!(DiscKey::parse_hex("80004375").is_err());
+        assert!(DiscKey::parse_hex(&"zz".repeat(16)).is_err());
+        assert!(DiscKey::parse_hex("").is_err());
+
+        // 16 raw bytes, 32 hex digits with a newline, and wrong sizes.
+        let dir = std::env::temp_dir();
+        let raw = dir.join(format!("tombox-dkey-raw-{}.dkey", std::process::id()));
+        std::fs::write(&raw, k.as_bytes()).unwrap();
+        assert_eq!(DiscKey::from_file(&raw).unwrap(), k);
+        let _ = std::fs::remove_file(&raw);
+        let hex = dir.join(format!("tombox-dkey-hex-{}.dkey", std::process::id()));
+        std::fs::write(&hex, "80004375BD894862186281CA9305C377\n").unwrap();
+        assert_eq!(DiscKey::from_file(&hex).unwrap(), k);
+        assert_eq!(
+            DiscKey::parse_spec(&hex.display().to_string()).unwrap(),
+            k
+        );
+        let _ = std::fs::remove_file(&hex);
+        let short = dir.join(format!("tombox-dkey-short-{}.dkey", std::process::id()));
+        std::fs::write(&short, b"123").unwrap();
+        let err = DiscKey::from_file(&short).unwrap_err().to_string();
+        assert!(err.contains("is 3 bytes; expected 16 raw bytes or 32 hexadecimal digits"), "{err}");
+        let _ = std::fs::remove_file(&short);
+        assert!(DiscKey::parse_spec("not-a-hex-key").is_err());
+    }
+
+    #[test]
+    fn decrypts_encrypted_sectors_when_a_key_is_supplied() {
+        // Synthetic ISO9660 image; encrypt the sector that holds HELLO.TXT and
+        // mark it as an encrypted region in sector 0.
+        let mut img = synthetic_iso();
+        let base_sectors = img.len() / 2048;
+        let total = base_sectors + 4;
+        img.resize(total * 2048, 0);
+        // Locate the file sectors with a plain read first.
+        let plain_path = temp_image("disc-key-plain", &img);
+        let mut plain = DiscImage::open(&plain_path).unwrap();
+        let hello_sector = plain.stat("HELLO.TXT").unwrap().extents.first().unwrap().sector;
+        let inner_sector = plain.stat("SUB/INNER.BIN").unwrap().extents.first().unwrap().sector;
+        assert_ne!(hello_sector, inner_sector);
+        let last_clear = total as u32 - 1;
+        assert!(hello_sector < inner_sector && inner_sector < last_clear as u64);
+        drop(plain);
+        let _ = std::fs::remove_file(&plain_path);
+
+        // Clear [0, hello), encrypted [hello, hello+1), clear [hello+1, total).
+        let key = [0x42u8; 16];
+        crate::test_support::encrypt_disc_range(&mut img, &key, hello_sector, hello_sector + 1);
+        let mut sec0 = vec![0u8; 2048];
+        sec0[0..4].copy_from_slice(&2u32.to_be_bytes());
+        for (i, b) in [hello_sector as u32, hello_sector as u32 + 1, last_clear]
+            .iter()
+            .enumerate()
+        {
+            sec0[12 + i * 4..16 + i * 4].copy_from_slice(&b.to_be_bytes());
+        }
+        img[..2048].copy_from_slice(&sec0);
+        let p = temp_image("disc-key", &img);
+
+        // Without a key: the encrypted file reads as ciphertext, the clear
+        // file still reads normally.
+        let mut no_key = DiscImage::open(&p).unwrap();
+        assert!(!no_key.has_disc_key());
+        let raw = no_key.read_file("HELLO.TXT", 100).unwrap();
+        assert_eq!(raw.len(), 11);
+        assert_ne!(raw, b"hello world");
+        assert_eq!(no_key.read_file("SUB/INNER.BIN", 100).unwrap(), vec![1, 2, 3, 4]);
+
+        // With the key: both files read in plaintext; short (unaligned) reads
+        // decrypt too, and the decrypted sector is visible through
+        // read_raw_sector.
+        let dk = DiscKey::from_bytes(key);
+        let mut disc = DiscImage::open_with_key(&p, Some(&dk)).unwrap();
+        assert!(disc.has_disc_key());
+        assert_eq!(disc.read_file("HELLO.TXT", 100).unwrap(), b"hello world");
+        assert_eq!(disc.read_prefix("HELLO.TXT", 5).unwrap().0, b"hello");
+        assert_eq!(disc.read_file("SUB/INNER.BIN", 100).unwrap(), vec![1, 2, 3, 4]);
+        let raw_sec = disc.read_raw_sector(hello_sector).unwrap();
+        assert_eq!(&raw_sec[..11], b"hello world");
+
+        // A wrong key gives wrong plaintext (no silent fallback).
+        let wrong = DiscKey::from_bytes([0x43u8; 16]);
+        let mut bad = DiscImage::open_with_key(&p, Some(&wrong)).unwrap();
+        assert_ne!(bad.read_file("HELLO.TXT", 100).unwrap(), b"hello world");
+        let _ = std::fs::remove_file(&p);
+
+        // A malformed region table fails loudly when a key is supplied; a
+        // plain image with no region table ignores the key.
+        let mut broken = img.clone();
+        broken[12..16].copy_from_slice(&0xFFFFu32.to_be_bytes());
+        let pb = temp_image("disc-key-broken", &broken);
+        let err = match DiscImage::open_with_key(&pb, Some(&dk)) {
+            Ok(_) => panic!("malformed region table accepted with a disc key"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("cannot decrypt with a disc key: sector 0 disc region table is invalid"), "{err}");
+        let _ = std::fs::remove_file(&pb);
+        let mut plain_img = synthetic_iso();
+        plain_img.resize(total * 2048, 0);
+        let pp = temp_image("disc-key-absent", &plain_img);
+        let mut d = DiscImage::open_with_key(&pp, Some(&dk)).unwrap();
+        assert!(!d.has_disc_key());
+        assert_eq!(d.read_file("HELLO.TXT", 100).unwrap(), b"hello world");
+        let _ = std::fs::remove_file(&pp);
     }
 }

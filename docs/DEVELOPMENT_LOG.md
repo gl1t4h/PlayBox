@@ -690,3 +690,76 @@ image.
   image; SELF and RAGE encryption on top).
 - No PS3 game has run yet: SPU emulation, PRX/NID HLE, RSX command stream/GPU
   backend, threads, filesystem, input, audio and storage are still missing.
+
+### Rule 4 correction: disc and RAGE decryption (2026-12-19)
+
+- The user pointed out that `CLAUDE.md` rule 4 (commit `cce6254`) allows
+  decryption: "You are absolutley allowed to decrypt files if needed. Only
+  thing is do not give decrypted files to github users (you can give decrypted
+  items from the launcher)". The earlier no-decryption reading (PS3-ADR-004,
+  -010, -011) was wrong; those ADRs are marked superseded.
+- New `crypto.rs` (AES-128/AES-256, CBC, GTA IV RAGE block cipher; FIPS-197 and
+  NIST SP 800-38A vectors) and `inflate.rs` (raw DEFLATE + zlib, Adler-32,
+  bounded output); `disc.rs` disc-sector decryption on read with a supplied
+  16-byte disc key (`DiscKey`, `open_with_key`; AES-128-CBC per 2048-byte
+  sector, IV = 12 zero bytes || big-endian LBA, encrypted sectors from the
+  sector 0 region table); `rpf.rs` RAGE TOC decryption (16 x AES-256-ECB per
+  16-byte block, public GTA IV key, tag `0xffffffff`), root name `/`,
+  compressed binary entries inflated (`read`/`read_path` return
+  `Result<Vec<u8>>`); `boot.rs` `preflight_with_key` and key-aware messages;
+  `ps3-boot --dkey`, `ps3-inspect --dkey/--extract/--rpf-extract`; launcher
+  Disc key field, `--launch --dkey`, `InvalidDiscKey`, 11 tests.
+- Verified on the real GTA IV disc with the public BLUS30127 disc key
+  `80004375BD894862186281CA9305C377`: `ps3-boot --dkey ...` exit 1 with 1
+  blocker (RAGE packages Ok: 38/38; `EBOOT.BIN` SELF v2 wrapper parsed,
+  ELF64 ET_EXEC entry `0x10e6e20`, 8 segments, 5 encrypted -> "SELF segment
+  decryption is not implemented"); without a key exit 1 with 2 blockers.
+  `ps3-inspect --rpf ps3.rpf` lists 864 files (988 entries, TOC decrypted);
+  extracted compressed `data/gta4ps3.png` (9267 -> 9415 bytes) equals plaintext
+  `PS3_GAME/ICON0.PNG` byte for byte (checked with `cmp`; outputs only in
+  `/tmp`, removed). `common.rpf` 461 files/333 compressed, `audio.rpf` 10
+  files, 35 `ps3/audio/sfx/*.rpf` RPF3 packages; resource entries fail loudly.
+- SELF segment decryption is not implemented (needs loader keys), so the game
+  still cannot boot. Decrypted files are never written into the repository.
+- Checks: `cargo test --release -p tombox-ps3 --locked` (133 unit + 4
+  integration) and `-p tombox-launcher` (11) pass; docs updated
+  (README, CLAUDE.md, COMPATIBILITY, ARCHITECTURE, TECHNICAL_DEBT, DECISIONS
+  ADR-012, GTA_IV_ANALYSIS, PS3_RESEARCH).
+- Workspace `cargo test --release --workspace --locked` exit 0; launcher
+  headless: `--launch <iso> --dkey <key>` → `PreflightBlocked(1)` exit 1,
+  without key → `PreflightBlocked(2)` exit 1, `--dkey ZZZZ` →
+  `InvalidDiscKey(...)` exit 1. MSI rebuilt and signed (`signtool verify /pa
+  /v`: 0 errors, 0 warnings): exe 13,327,000 bytes SHA-256
+  `4b4c0a4569aa8dd7a80e50286c5805cce247447ae5b6e31092419d3bdccca112`, MSI
+  4,603,904 bytes SHA-256
+  `23837c111e444b834866b01045db70b4b850ba9f7fbd8fd8487f32e3e456f1a5`;
+  uploaded to the `v0.1.0` release with updated notes; copied the exe to the
+  local launcher folder.
+
+### Review fixes after the decryption pass
+
+- `.gitignore`: ignore `*.dkey`, `*.iso`, `*.rpf`, `*.img`, `*.bik`, `*.pup`,
+  `*.pkg`, `decrypted/`, `extracted/` so decrypted game data or key files
+  cannot be staged by accident.
+- `disc.rs`: `DiscCrypto` keeps the expanded `Aes128` key (no per-sector key
+  schedule). `crypto.rs`: `Aes`/`Aes128` derive `Clone`.
+- `rpf.rs`: new `RpfArchive::parse_full` (whole archive + extent validation)
+  used by `ps3-inspect --rpf-extract`; 256 MiB inflate cap per compressed
+  entry; module docs now say retail GTA IV PS3 archives are little-endian
+  (observed) and both byte orders are detected.
+- `ps3-inspect.rs`: banner says "encrypted sectors are read decrypted"; RPF
+  failures with a supplied key add "(a disc key was supplied; it may not match
+  this disc)".
+- Launcher: Disc key field is masked (`password(true)`) and saved on every
+  change; headless `--launch` uses `--dkey`, otherwise the key saved in
+  `launcher.conf`.
+- Docs corrected from the review: `audio.rpf` sector `0x515710` (not
+  `0x515570`), RPF3 packages are little-endian, EBOOT SELF has 0
+  zlib-compressed segments (5 encrypted, 3 plain), `preflight_with_key`
+  wording, PS3_RESEARCH observed LE/RPF and SELF facts.
+- Re-ran `cargo test --release --workspace --locked` (exit 0; tombox-ps3 133
+  unit + 4 integration, tombox-launcher 11); `ps3-inspect --rpf` good key exit
+  0, wrong key exit 1 with hint, `--rpf-extract` with key wrote 9415 bytes,
+  without key exit 1; launcher `--launch --dkey` `PreflightBlocked(1)`,
+  without key `PreflightBlocked(2)`; MSI rebuilt/signed and release updated
+  again with the hashes above.
