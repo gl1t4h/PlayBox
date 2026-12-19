@@ -219,11 +219,14 @@ Honest ledger for the PS3 port. Updated continuously.
   table, `.rpf` headers anywhere under `PS3_GAME/USRDIR` (recursive walk; 38
   packages on the test disc), `EBOOT.BIN` and the execution backend.
 - `DiscRegions` (`disc.rs`) parses the sector 0 region table (big-endian
-  unencrypted region count at offset 0, boundaries at offsets 12, 16, 20 ...)
-  and the preflight reports a `disc encryption` step with the encrypted and
-  unencrypted sector ranges. When a `.rpf` package or `EBOOT.BIN` starts in an
-  encrypted range, the failure message names the range. Diagnostic only:
-  nothing is decrypted.
+  unencrypted region count at offset 0, boundaries at offsets 12, 16, 20 ...;
+  the final boundary is the last sector index). `parse_opt` returns `None` for
+  a zero count (plain, decrypted or synthetic image) and an error for a
+  non-zero malformed table. The preflight reports a `disc encryption` step:
+  `Ok` with the ranges (printed `[start, end)`, so the last region ends at
+  `total_sectors`), `Skipped` when absent, `Failed` with the parse error when
+  malformed. When a `.rpf` package or `EBOOT.BIN` starts in an encrypted range,
+  the failure message names the range. Diagnostic only: nothing is decrypted.
 - RPF header check only tests for a plaintext `RPF` + digit magic at the start
   of the file; it does not parse the archive. An encrypted retail package
   fails this check and the message says it is encrypted.

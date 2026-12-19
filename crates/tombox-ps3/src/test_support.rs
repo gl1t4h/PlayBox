@@ -142,6 +142,17 @@ pub fn minimal_sfb() -> Vec<u8> {
     out
 }
 
+/// Sector 0 of the retail GTA IV PS3 disc image (BLUS30127 v01.01): count 2,
+/// boundaries 0x69f, 0x521840, 0x54185f (last sector). Observed on the disc.
+pub fn gta_iv_disc_sector0() -> Vec<u8> {
+    let mut sec0 = vec![0u8; 2048];
+    sec0[0..4].copy_from_slice(&2u32.to_be_bytes());
+    sec0[12..16].copy_from_slice(&0x69fu32.to_be_bytes());
+    sec0[16..20].copy_from_slice(&0x521840u32.to_be_bytes());
+    sec0[20..24].copy_from_slice(&0x54185fu32.to_be_bytes());
+    sec0
+}
+
 pub fn minimal_sfo() -> Vec<u8> {
     let entries: [(&str, u16, Vec<u8>); 4] = [
         ("TITLE", 0x0204, b"Test Program\0".to_vec()),

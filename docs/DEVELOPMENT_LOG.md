@@ -532,13 +532,19 @@ image.
 ### Changes
 
 - `disc.rs`: `DiscRegions` parses the sector 0 region table (big-endian count,
-  boundaries, encrypted/unencrypted ranges, `is_encrypted`);
-  `DiscImage::read_raw_sector` reads raw sectors; 3 new tests (observed GTA IV
-  table, three-region example, malformed tables).
-- `boot.rs`: the preflight now has a `disc encryption` step that reports the
-  encrypted and unencrypted sector ranges; the `RAGE packages` and `EBOOT.BIN`
-  failures say when the files start inside the encrypted range and that
-  decryption is out of scope; the "filler" wording is gone. 1 new test.
+  boundaries, encrypted/unencrypted ranges via one `regions()` helper,
+  `is_encrypted`, `describe`); `parse_opt` returns `None` for a zero count and
+  an error for a non-zero malformed table; `DiscImage::read_raw_sector` reads
+  raw sectors; 5 new tests (observed GTA IV table, three-region example,
+  count 1 all-unencrypted region, `parse_opt` absent vs invalid, malformed
+  tables). The sector 0 fixture is shared through `test_support`.
+- `boot.rs`: the preflight now has a `disc encryption` step: `Ok` with the
+  encrypted and unencrypted sector ranges (printed `[start, end)`), `Skipped`
+  when sector 0 has a zero region count, `Failed` with the parse error when a
+  non-zero table is malformed. The `RAGE packages` and `EBOOT.BIN` failures
+  say when the files start inside the encrypted range and that decryption is
+  out of scope; the "filler" wording is gone. 3 new tests, including
+  synthetic-ISO preflights for a valid encrypted table and a malformed table.
 - Docs: README, CLAUDE, `docs/GTA_IV_ANALYSIS.md`, `PS3_RESEARCH.md`,
   `COMPATIBILITY.md`, `TECHNICAL_DEBT.md`, `ARCHITECTURE.md`, `DECISIONS.md`
   (PS3-ADR-010) and this log now state the observed root cause instead of
@@ -546,21 +552,22 @@ image.
 
 ### Commands and results
 
-- `cargo test --release --workspace --locked` → passes (tombox-ps3 92 unit + 4
+- `cargo test --release --workspace --locked` → passes (tombox-ps3 96 unit + 4
   integration; tombox-launcher 10 unit).
 - `ps3-boot <GTA IV ISO>` → exit 1, 2 blockers; new steps:
   - `[ok  ] disc encryption: sector 0 region table: encrypted sectors [0x69f..0x521840], unencrypted sectors [0x0..0x69f, 0x521840..0x541860]; the per-disc key is not in the image and decryption is out of scope (CLAUDE.md rule 4)`
-  - `[FAIL] RAGE packages: 38 package(s) ...; all 38 package(s) start in the encrypted sector range(s) [0x69f..0x521840] listed in sector 0: their contents are encrypted retail disc data, so no plaintext RPF header can exist without decryption (out of scope: CLAUDE.md rule 4)`
-  - `[FAIL] EBOOT.BIN: ... entropy 7.9998 bits/byte; the file starts at sector 0x517cba, inside the encrypted sector range(s) [0x69f..0x521840] listed in sector 0: this is encrypted retail disc data, not a plaintext header. Decryption needs the per-disc key and is out of scope (CLAUDE.md rule 4)`
+  - `[FAIL] RAGE packages: 38 package(s) ...; all 38 package(s) start in the encrypted sector range(s) [0x69f..0x521840] listed in sector 0: their contents are encrypted retail disc data, so no plaintext RPF header can exist without decryption; the per-disc key is not in the image and decryption is out of scope (CLAUDE.md rule 4)`
+  - `[FAIL] EBOOT.BIN: ... entropy 7.9998 bits/byte; the file starts at sector 0x517cba, inside the encrypted sector range(s) [0x69f..0x521840] listed in sector 0: this is encrypted retail disc data, not a plaintext header; the per-disc key is not in the image and decryption is out of scope (CLAUDE.md rule 4)`
 - `playbox-launcher --launch <GTA IV ISO>` → new signed build reports the same
   steps, `Game cannot start: 2 blocker(s).`, `PreflightBlocked(2)`, exit 1.
-- `./tools/build-launcher-msi.sh` → exit 0; exe 13,258,392 bytes (SHA-256
-  `0e415f23057f6363334cd9b05781853a078bb000e47ce306cabdaeda9c111635`), MSI
-  4,575,232 bytes (SHA-256
-  `a457549c66c174a50d0854ece3fa5a62d2b96a9d5969e692eacefe19a2e0d377`); both
+- `./tools/build-launcher-msi.sh` → exit 0; exe 13,261,976 bytes (SHA-256
+  `b26a15be08459747bb08b4fabf821e9c48e85f7f7821b8980b3350a2a40086be`), MSI
+  4,579,328 bytes (SHA-256
+  `91ec63d964005052583d7c8b7e8e540bba29d4bb7145e168a4ac002780e00101`); both
   verified by `signtool verify /pa /v` with 0 errors and 0 warnings. Replaced
   the `v0.1.0` release asset with the new signed MSI and updated the release
-  notes.
+  notes; copied the new signed exe to
+  `C:/Users/shyew/Downloads/PlayBox/launcher/playbox-launcher.exe`.
 
 ### Remaining hard blockers
 

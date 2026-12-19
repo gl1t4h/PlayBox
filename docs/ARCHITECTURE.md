@@ -83,7 +83,9 @@ D3D12.x wrapper and RDNA2 shader translator are not reused by the PS3 path.
 2. Check `PS3_DISC.SFB`.
 3. Parse `PS3_GAME/PARAM.SFO`.
 4. Read the sector 0 disc encryption region table and report the encrypted and
-   unencrypted sector ranges (diagnostic only; nothing is decrypted).
+   unencrypted sector ranges: `Ok` when present, `Skipped` when sector 0 has a
+   zero region count, `Failed` with the parse error when a non-zero table is
+   malformed (diagnostic only; nothing is decrypted).
 5. Check the `.rpf` packages in `PS3_GAME/USRDIR` for plaintext RPF headers;
    if they start in an encrypted range, the failure message says so.
 6. Identify `PS3_GAME/USRDIR/EBOOT.BIN` (SELF, ELF or unknown payload); if it

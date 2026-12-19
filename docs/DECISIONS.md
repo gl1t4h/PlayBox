@@ -245,7 +245,7 @@ thread and no unmap on `sys_memory_free`.
 syscall test; launcher tests `launch_runs_bootable_iso_until_the_program_exits`,
 `compile_on_launch_succeeds_and_then_runs_the_game` and
 `launch_reports_execution_failure_for_a_bad_eboot`. Workspace
-`cargo test --release --workspace --locked` passes (tombox-ps3: 88 unit + 4
+`cargo test --release --workspace --locked` passes (tombox-ps3: 96 unit + 4
 integration; tombox-launcher: 10).
 
 ---
@@ -376,10 +376,10 @@ PowerShell hangs on this PC.
 key, `Root` and `TrustedPublisher` present (`status` exits 0). Running `install`
 again with the certificate already trusted keeps it and exits 0 without asking
 for confirmation.
-`./tools/build-launcher-msi.sh` → exe (13,258,392 bytes, SHA-256
-`0e415f23057f6363334cd9b05781853a078bb000e47ce306cabdaeda9c111635`) and MSI
-(4,575,232 bytes, SHA-256
-`a457549c66c174a50d0854ece3fa5a62d2b96a9d5969e692eacefe19a2e0d377`) both
+`./tools/build-launcher-msi.sh` → exe (13,261,976 bytes, SHA-256
+`b26a15be08459747bb08b4fabf821e9c48e85f7f7821b8980b3350a2a40086be`) and MSI
+(4,579,328 bytes, SHA-256
+`91ec63d964005052583d7c8b7e8e540bba29d4bb7145e168a4ac002780e00101`) both
 verified by `signtool verify /pa /v` with 0 errors and a DigiCert RFC 3161
 timestamp (rebuilt after the audit fixes and the disc-encryption diagnostics;
 the earlier build was 13,250,200 / 4,575,232 bytes). Silent install to a chosen folder installed the signed exe
@@ -427,12 +427,15 @@ right, and is there a code fix that lets the game boot?
 
 **Decision.** Option 2. No decryption or key handling is added. The boot
 preflight reads the sector 0 region table (`DiscRegions` in `disc.rs`) and
-reports a `disc encryption` step; the `EBOOT.BIN` and RAGE package failure
-messages state when files start in an encrypted range and why this is out of
-scope. The incorrect "filler" diagnosis is corrected in all docs (the data is
-encrypted retail disc data, not random filler). No code change can make GTA IV
-boot from this image under rule 4, and the missing SPU/PRX/RSX layers are a
-separate, much larger gap.
+reports a `disc encryption` step: `Ok` with the encrypted and unencrypted
+sector ranges when a table is present, `Skipped` when sector 0 has a zero
+region count (plain, decrypted or synthetic image), and `Failed` with the
+parse error when a non-zero table is malformed. The `EBOOT.BIN` and RAGE
+package failure messages state when files start in an encrypted range and why
+this is out of scope. The incorrect "filler" diagnosis is corrected in all
+docs (the data is encrypted retail disc data, not random filler). No code
+change can make GTA IV boot from this image under rule 4, and the missing
+SPU/PRX/RSX layers are a separate, much larger gap.
 
 **Rejected.** Option 1 breaks the project's non-negotiable rule 4 (no
 console-security circumvention, key extraction or package decryption). Option
@@ -444,7 +447,9 @@ supplied plaintext/decrypted disc image, and a full GTA IV run would still
 need SPU emulation, PRX/NID libraries, an RSX GPU backend and host services.
 
 **Tests.** New `disc.rs` tests for the region table (GTA IV layout, three-region
-example, malformed tables); new `boot.rs` test for the encrypted-range message;
+example, one all-unencrypted region, `parse_opt` absent vs invalid, malformed
+tables); new `boot.rs` tests for the encrypted-range message and for synthetic
+ISO preflights with a valid encrypted table and with a malformed one;
 `ps3-boot` on the GTA IV ISO reports the `disc encryption` step and says
 EBOOT.BIN (sector `0x517cba`) and all 38 `.rpf` packages start in the encrypted
 range.
