@@ -16,13 +16,19 @@ Honest ledger for the PS3 port. Updated continuously.
   packs/unpacks, derivatives, flow control, fp16 registers, condition codes,
   indexed constants and vertex branches/calls fail loudly. See "RSX shader
   translation (`rsx.rs`)" below.
-- **Shaders inside `.rpf` packages**: `shaders.rs` does not scan `.rpf`
-  files because RPF parsing is not implemented.
+- **Shaders inside `.rpf` packages**: `shaders.rs` does not read `.rpf`
+  files yet, although the RPF parser (`rpf.rs`) exists; only `EBOOT.BIN` and
+  loose files are scanned.
 - **SELF payload decryption / decompression**: out of scope for decryption;
   zlib decompression of plaintext compressed segments is not implemented.
-- **RAGE RPF2/RPF3 package parsing**: not started. The test disc's `.rpf`
-  files start in the encrypted disc sector range (decryption out of scope), so
-  a parser cannot be validated against it.
+- **RAGE RPF beyond plaintext parsing**: RPF2/RPF3 headers, tables of
+  contents, directory trees and uncompressed binary files are parsed
+  (`rpf.rs`), but compressed entries are not decompressed, RAGE resource
+  entries are not extracted, RPF3 name hashes are not resolved to real names,
+  and RPF0/RPF1/RPF4 and later versions are not supported. Encrypted tables
+  and files are not decrypted. The test disc's `.rpf` files start in the
+  encrypted disc sector range (decryption out of scope), so the parser is
+  validated with synthetic fixtures only.
 - **Audio, input, save data, networking**: not started.
 
 ## Parser limits and assumptions
@@ -213,6 +219,46 @@ Honest ledger for the PS3 port. Updated continuously.
   file. Tested with synthetic blobs only; no real game shader has been seen
   yet.
 
+### RAGE RPF archive (`rpf.rs`)
+
+- Format sources: GTAMods "RPF archive", Swage `rpf.md`,
+  ThirteenAG GTAIV.EFLC.FusionFix `rpfloader.ixx` and the `rage-rpf` crate.
+  Header: magic `RPF2`/`RPF3`, table-of-contents size, entry count, unknown
+  word, header decryption tag, and (GTA IV, offset 20) `FileDecryptionTag`.
+  Table of contents at `0x800`: `entry_count` 16-byte entries, then the RPF2
+  name table. RPF3 has no name table: entries carry 32-bit name hashes and the
+  parser shows them as `0xXXXXXXXX` placeholders.
+- Entry words: name offset/hash; size (binary) or on-disk size (resource) or
+  flags (directory); offset, or content index with bit 31 = directory; last
+  word with bit 31 = resource, bit 30 = compressed, low 30 bits = size in
+  archive (binary), entry count (directory) or resource flags. For resource
+  entries the low byte of the offset word is the resource type and the stored
+  size is the second word.
+- Byte order: big-endian (PS3) is tried first; little-endian (PC) is accepted
+  only when the big-endian fields are implausible and the little-endian fields
+  are plausible. If both interpretations are plausible the parser picks
+  big-endian. Caps: `1..=16,777,216` entries and a table of contents up to
+  256 MiB.
+- Strict validation, not yet checked against a real plaintext RPF archive:
+  entry 0 is the root directory; every entry is reachable from the root
+  exactly once (no cycles, shared children, or orphan entries); directory
+  child ranges are inside the entry table; RPF2 names are NUL-terminated UTF-8
+  without `/`, `\`, `.`, `..` or control characters; uncompressed binary
+  entries must have on-disk size equal to size; data ranges must start after
+  the table of contents and (with `validate_extents`) end inside the archive.
+  Overlapping file ranges are not checked.
+- `RpfArchive::parse` rejects an encrypted table of contents (header tag
+  non-zero). `RpfArchive::read` refuses archives with `FileDecryptionTag`
+  non-zero, compressed entries (`decompression is not implemented`) and
+  resource entries (`not extracted yet`); it returns slices of the parsed
+  buffer for uncompressed unencrypted binary entries only. Nothing is
+  decrypted or decompressed.
+- The boot preflight and `ps3-inspect --rpf` read a 64 KiB prefix, re-read up
+  to the table-of-contents end (cap 64 MiB) when needed, then parse and call
+  `validate_extents` with the file size. All tests use synthetic RPF2/RPF3
+  archives (`test_support.rs`) Big-endian, little-endian, RPF3 hashes,
+  encrypted tags, compressed/resource entries, malformed trees/names/ranges.
+
 ### Boot preflight (`boot.rs`)
 
 - Checks `PS3_DISC.SFB`, `PARAM.SFO`, the sector 0 disc encryption region
@@ -227,9 +273,13 @@ Honest ledger for the PS3 port. Updated continuously.
   `total_sectors`), `Skipped` when absent, `Failed` with the parse error when
   malformed. When a `.rpf` package or `EBOOT.BIN` starts in an encrypted range,
   the failure message names the range. Diagnostic only: nothing is decrypted.
-- RPF header check only tests for a plaintext `RPF` + digit magic at the start
-  of the file; it does not parse the archive. An encrypted retail package
-  fails this check and the message says it is encrypted.
+- The `RAGE packages` step uses the RPF parser (`rpf.rs`): each `.rpf` is read
+  from the start, the header, table of contents and tree are parsed, data
+  extents are checked against the file size, and the step reports version,
+  entry count and file counts. Encrypted tables/files, compressed entries,
+  malformed headers/trees and data without an `RPF` + digit magic fail with
+  the reason; when every package starts in an encrypted disc range, the
+  failure message adds the sector-range note.
 - The "execution backend" step is Ok for a plain ELF or plaintext SELF
   `ET_EXEC` and fails for `ET_DYN`/PRX modules or unreadable executables. It
   does not check PRX/NID imports: a real title still stops at its first

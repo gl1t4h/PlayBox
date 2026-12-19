@@ -17,6 +17,7 @@ The PS3 port is at the start of the work. What exists now:
 | PARAM.SFO parser | implemented, unit-tested, run on the GTA IV PS3 disc |
 | ELF64 big-endian PowerPC64 parser | implemented, unit-tested (synthetic fixture) |
 | PS3 SELF wrapper parser (plaintext headers only, no decryption) | implemented, unit-tested (synthetic fixture) |
+| RAGE RPF2/RPF3 package parser (`tombox_ps3::rpf`) | implemented, unit-tested (synthetic fixtures): plaintext header, table of contents, directory tree, data extent checks and uncompressed binary files; encrypted tables/files, compressed entries and resource entries fail loudly |
 | Boot preflight (`ps3-boot`) | implemented; fails loudly on the test disc |
 | Cell PPE interpreter (big-endian PPC64, integer/FP subset) | implemented, unit-tested, runs the small test ELF |
 | Game execution (`tombox_ps3::exec`) | implemented, unit-tested on synthetic ISO, ELF and SELF images: loads `PS3_GAME/USRDIR/EBOOT.BIN` (plain ELF64 or plaintext SELF, `ET_EXEC`) and runs it on the PPE interpreter |
@@ -116,8 +117,15 @@ list. The short version:
   `<vp|fp>-<sha256>.glsl` file per distinct program plus `manifest.txt`, and
   writes nothing if any shader uses an unsupported feature (the error names
   the source, program kind and instruction count). `.rpf` packages are not
-  scanned because RPF parsing is not implemented. A disc with no
-  CgBinaryProgram shader fails with an explicit error.
+  scanned yet: the RPF parser exists (`rpf.rs`), but shader precompilation
+  does not read package contents yet. A disc with no CgBinaryProgram shader
+  fails with an explicit error.
+- **RAGE package parser** (`tombox_ps3::rpf`): reads plaintext RPF2 (GTA IV)
+  and RPF3 (GTA IV audio) archives: header, table of contents, directory tree,
+  data extent checks and uncompressed binary files. Encrypted tables or file
+  contents, compressed entries, RAGE resource entries and malformed data fail
+  loudly; nothing is decrypted or decompressed. `ps3-inspect <iso> --rpf
+  <disc-path>` lists a package's files. Tested with synthetic archives only.
 - **GTA IV test disc**: `EBOOT.BIN` and all 38 `.rpf` packages start in the
   encrypted sector range of the retail disc image (decryption out of scope),
   so `--compile-shaders` fails with "no RSX shader programs found" (RPF not
@@ -178,12 +186,14 @@ the publisher.
 ## Usage
 
 ```
-ps3-inspect <disc.iso> [--tree] [--sfo] [--eboot] [--all] [--depth N] [--file <path>]
+ps3-inspect <disc.iso> [--tree] [--sfo] [--eboot] [--all] [--depth N] [--file <path>] [--rpf <path>]
 ps3-boot <disc.iso>
 ps3-run <elf-file> [--max-steps N]
 ```
 
-`ps3-inspect` reads the disc filesystem and prints facts. `ps3-boot` runs the
+`ps3-inspect` reads the disc filesystem and prints facts; `--rpf <path>` parses
+an RPF2/RPF3 package on the disc and lists its files (it fails loudly for
+encrypted or malformed packages). `ps3-boot` runs the
 boot preflight and exits non-zero when a required platform layer is missing.
 `ps3-run` runs a plain ELF64 PPC64 file on the Cell PPE interpreter and exits
 non-zero when an instruction or system layer is not supported.
@@ -197,7 +207,7 @@ ps3-boot "GTAIV/Grand Theft Auto IV (USA) (En,Fr,De,Es,It).iso"
 ## Repository layout
 
 ```
-crates/tombox-ps3       PS3 port foundation (disc, SFO, ELF, SELF, PPE interpreter, LV2 subset, game execution, RSX shader translator, boot preflight, shader precompile)
+crates/tombox-ps3       PS3 port foundation (disc, SFO, ELF, SELF, RPF parser, PPE interpreter, LV2 subset, game execution, RSX shader translator, boot preflight, shader precompile)
 crates/tombox-launcher  Windows launcher (game folder, ISO list, shader step, launch, CLI modes)
 crates/tombox-pe        Xbox-era PE32+ parser (legacy, not used by the PS3 port)
 crates/tombox-cli       Xbox-era pe-inspect (legacy)
@@ -232,7 +242,8 @@ analyse.
 
 - No console-security circumvention, key extraction or package decryption.
   The SELF parser reads plaintext headers only and reports encrypted payloads
-  as unsupported.
+  as unsupported; the RPF parser reads plaintext tables and uncompressed
+  files only and reports encrypted or compressed entries as unsupported.
 - Game executables and assets are not distributed with this project.
 - Not affiliated with Microsoft, Sony or any game publisher. PlayStation, PS3
   and Xbox are trademarks of their owners.

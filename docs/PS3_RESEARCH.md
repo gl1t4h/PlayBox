@@ -129,17 +129,33 @@ hypothesis to verify.
 
 ## 6. RAGE packages (GTA IV)
 
-- `[PUB]` GTA IV uses RAGE package (`.rpf`) archives. RPF2/RPF3 headers are
-  20 bytes: magic u32, TOC size u32, entry count i32, unknown i32, encrypted
-  u32; the table of contents starts at 0x800. RPF3 magic is ASCII `RPF3`
-  (`52 50 46 33`). Community sources assign RPF2 to base GTA IV and RPF3 to
-  GTA IV Audio / MCLA; confirm per archive. (GTAMods RPF archive; ThirteenAG
-  GTAIV.EFLC.FusionFix rpfloader)
+- `[PUB]` GTA IV uses RAGE package (`.rpf`) archives. The RPF2/RPF3 header is
+  20 bytes: magic u32 (`RPF2` = `52 50 46 32`, `RPF3` = `52 50 46 33`), TOC
+  size u32, entry count i32, unknown i32, header decryption tag u32. GTA IV
+  (RPF2) adds a `FileDecryptionTag` u32 at offset 20 (24-byte header); non-zero
+  means file contents are encrypted, and a non-zero header decryption tag
+  means the table of contents is encrypted. Community sources assign RPF2 to
+  GTA IV and RPF3 to GTA IV Audio / MCLA; confirm per archive. (GTAMods RPF
+  archive; Swage `rpf.md`; ThirteenAG GTAIV.EFLC.FusionFix `rpfloader.ixx`;
+  `rage-rpf` `archive.rs`)
+- `[PUB]` The table of contents starts at `0x800`: `entry_count` entries of
+  16 bytes, then (RPF2 only) a NUL-terminated name table. Entry words: name
+  offset (RPF2) or 32-bit name hash (RPF3); size (binary), on-disk size
+  (resource) or flags (directory); offset, or content index with bit 31 set
+  for a directory; last word with bit 31 set for a resource, bit 30 set for
+  compression, and the low bits holding the size in the archive (binary), the
+  entry count (directory) or resource flags. Entry 0 is the root directory;
+  each directory lists contiguous child entries. RPF3 is the same layout with
+  hashed names. Fields use the archive's byte order: big-endian on the PS3,
+  little-endian on the PC; the PS3 order is an inference from the Cell PPE
+  being big-endian. (Swage `rpf.md`; ThirteenAG GTAIV.EFLC.FusionFix
+  `rpfloader.ixx`; `rage-rpf` `archive.rs`)
 - `[OBS]` On the test disc, all 38 `.rpf` files (3 top-level plus 35 under
   `ps3/audio/sfx/`) start in the encrypted sector range; they do not start
   with `RPF` + digit and their first 64 KiB have entropy 7.9966 to 7.9977
   bits/byte. They are not plaintext RPF archives, so RPF parsing cannot be
-  validated on this disc.
+  validated on this disc; `rpf.rs` is covered by synthetic RPF2/RPF3 archives
+  only.
 - `[PUB]` PS3 GTA IV RPF archives are encrypted by RAGE on top of the disc
   layer; community tools decrypt them with a key taken from the decrypted game
   executable (OpenIV/SparkIV on PC; the PS3 key differs).
@@ -178,5 +194,8 @@ hypothesis to verify.
 - scetool `sce.h` — https://github.com/naehrwert/scetool/blob/master/sce.h
 - PowerPC ELF64 ABI — https://refspecs.linuxfoundation.org/ELF/ppc64/PPC-elf64abi-1.9.pdf
 - GTAMods RPF archive — https://gtamods.com/wiki/RPF_archive
+- Swage RAGE RPF notes — https://github.com/0x1F9F1/Swage/blob/master/src/games/rage/rpf.md
+- ThirteenAG GTAIV.EFLC.FusionFix RPF loader — https://github.com/ThirteenAG/GTAIV.EFLC.FusionFix/blob/master/source/rpfloader.ixx
+- `rage-rpf` crate archive parser — https://docs.rs/rage-rpf/latest/src/rage_rpf/archive.rs.html
 - Power ISA 3.1B — https://wiki.raptorcs.com/w/images/d/d3/OPF_PowerISA_v3.1B.pdf
 - IBM Documentation: PowerPC instruction set — https://www.ibm.com/docs/en/aix/7.2.0

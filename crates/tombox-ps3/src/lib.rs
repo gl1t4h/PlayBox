@@ -22,6 +22,9 @@
 //!   GLSL 330 translator for the documented opcode subset.
 //! * [`shaders`] — RSX shader precompilation: scan a disc for CgBinaryProgram
 //!   blobs, translate them and write a GLSL shader cache.
+//! * [`rpf`] — RAGE package (RPF2/RPF3) archive parser: plaintext header,
+//!   table of contents, directory tree and uncompressed binary files. No
+//!   decryption or decompression.
 //!
 //! Every parser is bounds-checked and zero-dependency.
 
@@ -31,6 +34,7 @@ pub mod elf;
 pub mod exec;
 pub mod lv2;
 pub mod ppc;
+pub mod rpf;
 pub mod rsx;
 pub mod self_file;
 pub mod shaders;
@@ -44,6 +48,7 @@ pub use elf::{ElfFile, ElfHeader, ProgramHeader, SectionHeader};
 pub use exec::{run_bytes, run_disc, RunReport, RunStop};
 pub use lv2::Lv2;
 pub use ppc::{Memory, Ppc64};
+pub use rpf::{ByteOrder, RpfArchive, RpfEntry, RpfEntryKind, RpfFile, RpfHeader, RpfVersion};
 pub use rsx::{CgShader, ShaderKind, TranslatedShader};
 pub use self_file::{SceHeader, SegmentInfo, SelfFile, SelfHeader};
 pub use sfo::{ParamSfo, SfoEntry, SfoValue};

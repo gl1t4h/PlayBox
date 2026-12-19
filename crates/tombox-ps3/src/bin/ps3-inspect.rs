@@ -2,19 +2,22 @@
 //! and RAGE packages.
 //!
 //! Usage:
-//!   ps3-inspect <image.iso> [--tree] [--sfo] [--eboot] [--all] [--depth N] [--file <path>]
+//!   ps3-inspect <image.iso> [--tree] [--sfo] [--eboot] [--all] [--depth N] [--file <path>] [--rpf <path>]
 
 use std::process::ExitCode;
-use tombox_ps3::{entropy, DiscImage, ElfFile, ParamSfo, SelfFile, SfoValue};
+use tombox_ps3::{
+    entropy, DiscImage, ElfFile, ParamSfo, RpfArchive, RpfEntryKind, RpfHeader, SelfFile, SfoValue,
+};
 
 fn print_help() {
-    println!("ps3-inspect <image.iso> [--tree] [--sfo] [--eboot] [--all] [--depth N] [--file <path>]");
+    println!("ps3-inspect <image.iso> [--tree] [--sfo] [--eboot] [--all] [--depth N] [--file <path>] [--rpf <path>]");
     println!("  --tree        list the filesystem tree (default depth 6)");
     println!("  --sfo         print every PARAM.SFO entry");
     println!("  --eboot       inspect PS3_GAME/USRDIR/EBOOT.BIN (SELF or ELF)");
     println!("  --all         --tree --sfo --eboot");
     println!("  --depth N     maximum tree depth");
     println!("  --file <path> print file size and extents");
+    println!("  --rpf <path>  parse an RPF2/RPF3 package on the disc and list its files");
 }
 
 fn main() -> ExitCode {
@@ -26,6 +29,7 @@ fn main() -> ExitCode {
     let mut all = false;
     let mut depth = 6usize;
     let mut file_path: Option<String> = None;
+    let mut rpf_path: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -40,6 +44,10 @@ fn main() -> ExitCode {
             "--file" => {
                 i += 1;
                 file_path = args.get(i).cloned();
+            }
+            "--rpf" => {
+                i += 1;
+                rpf_path = args.get(i).cloned();
             }
             "-h" | "--help" => {
                 print_help();
@@ -94,6 +102,97 @@ fn main() -> ExitCode {
             Err(e) => {
                 eprintln!("{fp}: {e}");
                 return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Some(rp) = &rpf_path {
+        let (prefix, size) = match disc.read_prefix(rp, 64 * 1024) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{rp}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let header = match RpfHeader::parse(&prefix) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("{rp}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        println!("RPF: {}", header.describe());
+        if header.file_encryption_tag != 0 {
+            eprintln!(
+                "{rp}: file contents are encrypted (FileDecryptionTag {:#010x}): the RAGE key is not available and decryption is out of scope (CLAUDE.md rule 4)",
+                header.file_encryption_tag
+            );
+            return ExitCode::FAILURE;
+        }
+        let need = header.toc_end();
+        if need > size {
+            eprintln!(
+                "{rp}: {} table of contents is truncated: need {need} bytes, file is {size} bytes",
+                header.version.name()
+            );
+            return ExitCode::FAILURE;
+        }
+        if need > 64 * 1024 * 1024 {
+            eprintln!(
+                "{rp}: table of contents ({need} bytes) exceeds the 64 MiB limit"
+            );
+            return ExitCode::FAILURE;
+        }
+        let buf = if need <= prefix.len() as u64 {
+            prefix
+        } else {
+            match disc.read_prefix(rp, need as usize) {
+                Ok((b, _)) => b,
+                Err(e) => {
+                    eprintln!("{rp}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        };
+        let archive = match RpfArchive::parse(&buf) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("{rp}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(e) = archive.validate_extents(size) {
+            eprintln!("{rp}: {e}");
+            return ExitCode::FAILURE;
+        }
+        let files = archive.files();
+        println!("  {} entries, {} file(s):", archive.entries().len(), files.len());
+        for f in &files {
+            match &f.entry.kind {
+                RpfEntryKind::Binary {
+                    offset,
+                    stored_size,
+                    size,
+                    compressed,
+                } => println!(
+                    "  [{}] {} ({}{} bytes, {} bytes uncompressed, offset {:#x})",
+                    f.entry.index,
+                    f.path,
+                    if *compressed { "compressed, " } else { "" },
+                    stored_size,
+                    size,
+                    offset
+                ),
+                RpfEntryKind::Resource {
+                    offset,
+                    stored_size,
+                    resource_type,
+                    flags,
+                } => println!(
+                    "  [{}] {} (resource, {} bytes, offset {:#x}, type {:#04x}, flags {:#x})",
+                    f.entry.index, f.path, stored_size, offset, resource_type, flags
+                ),
+                RpfEntryKind::Directory { .. } => {}
             }
         }
     }

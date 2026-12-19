@@ -9,9 +9,10 @@
 
 use crate::disc::{DiscImage, DiscRegions, SECTOR};
 use crate::elf::{ElfFile, ET_DYN};
+use crate::rpf::{RpfArchive, RpfEntryKind, RpfHeader};
 use crate::self_file::SelfFile;
 use crate::sfo::ParamSfo;
-use crate::entropy;
+use crate::{entropy, Error};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +115,99 @@ fn encrypted_rpfs_note(
         rpfs.len(),
         sector_ranges(&r.encrypted_ranges())
     )
+}
+
+const RPF_PREFIX_LEN: usize = 64 * 1024;
+const MAX_RPF_TOC_READ: u64 = 64 * 1024 * 1024;
+
+/// Error text for the preflight without the generic `unsupported: ` prefix
+/// (the message itself says what is unsupported and why).
+fn rpf_message(e: Error) -> String {
+    match e {
+        Error::Unsupported(m) => m,
+        other => other.to_string(),
+    }
+}
+
+/// Parse one RAGE package for the preflight. Returns a one-line summary on
+/// success or the reason it failed (no RPF header, encrypted, malformed).
+fn inspect_rpf(
+    disc: &mut DiscImage,
+    path: &str,
+    size: u64,
+) -> std::result::Result<String, String> {
+    let (prefix, _) = disc
+        .read_prefix(path, RPF_PREFIX_LEN)
+        .map_err(|e| format!("cannot read: {e}"))?;
+    if prefix.len() < 4 || &prefix[0..3] != b"RPF" || !prefix[3].is_ascii_digit() {
+        let ent = entropy(&prefix);
+        return Err(format!(
+            "{size} bytes, first bytes [{}], entropy {:.4} over {} bytes: no RPF2/RPF3 header",
+            hex_prefix(&prefix, 4),
+            ent,
+            prefix.len()
+        ));
+    }
+    let header = RpfHeader::parse(&prefix).map_err(rpf_message)?;
+    if header.file_encryption_tag != 0 {
+        return Err(format!(
+            "{}: file contents are encrypted (FileDecryptionTag {:#010x}): the RAGE key is not available and decryption is out of scope (CLAUDE.md rule 4)",
+            header.version.name(),
+            header.file_encryption_tag
+        ));
+    }
+    let need = header.toc_end();
+    if need > size {
+        return Err(format!(
+            "{} table of contents is truncated: need {need} bytes (0x800 + {}), file is {size} bytes",
+            header.version.name(),
+            header.toc_size
+        ));
+    }
+    if need > MAX_RPF_TOC_READ {
+        return Err(format!(
+            "{} table of contents ({need} bytes) exceeds the {MAX_RPF_TOC_READ}-byte preflight limit",
+            header.version.name()
+        ));
+    }
+    let buf = if need <= prefix.len() as u64 {
+        prefix
+    } else {
+        disc.read_prefix(path, need as usize)
+            .map_err(|e| format!("cannot read table of contents: {e}"))?
+            .0
+    };
+    if (buf.len() as u64) < need {
+        return Err(format!(
+            "{} table of contents is truncated: need {need} bytes, read {}",
+            header.version.name(),
+            buf.len()
+        ));
+    }
+    let archive = RpfArchive::parse(&buf).map_err(rpf_message)?;
+    archive.validate_extents(size).map_err(rpf_message)?;
+    let files = archive.files();
+    let (mut binaries, mut resources, mut compressed) = (0usize, 0usize, 0usize);
+    for f in &files {
+        match f.entry.kind {
+            RpfEntryKind::Binary { compressed: c, .. } => {
+                binaries += 1;
+                if c {
+                    compressed += 1;
+                }
+            }
+            RpfEntryKind::Resource { .. } => resources += 1,
+            RpfEntryKind::Directory { .. } => {}
+        }
+    }
+    Ok(format!(
+        "{}; {} file(s) ({} binary, {} resource, {} compressed)",
+        header.describe(),
+        files.len(),
+        binaries,
+        resources,
+        compressed
+    ))
 }
 
 pub fn preflight(path: &Path) -> BootReport {
@@ -260,35 +354,27 @@ pub fn preflight(path: &Path) -> BootReport {
                 );
             } else {
                 let mut good = 0usize;
+                let mut parsed = Vec::new();
                 let mut bad = Vec::new();
                 for (p, _, size) in &rpfs {
                     let name = p.strip_prefix(USRDIR_PREFIX).unwrap_or(p);
-                    match disc.read_prefix(p, 64 * 1024) {
-                        Ok((b, _)) => {
-                            let magic = &b[..b.len().min(4)];
-                            let is_rpf = magic.len() == 4
-                                && &magic[0..3] == b"RPF"
-                                && magic[3].is_ascii_digit();
-                            if is_rpf {
-                                good += 1;
-                            } else {
-                                let ent = entropy(&b);
-                                bad.push(format!(
-                                    "{name} ({size} bytes, first bytes [{}], entropy {:.4} over {} bytes)",
-                                    hex_prefix(&b, 4),
-                                    ent,
-                                    b.len()
-                                ));
-                            }
+                    match inspect_rpf(&mut disc, p, *size) {
+                        Ok(summary) => {
+                            good += 1;
+                            parsed.push(format!("{name}: {summary}"));
                         }
-                        Err(err) => bad.push(format!("{name}: {err}")),
+                        Err(msg) => bad.push(format!("{name}: {msg}")),
                     }
                 }
                 if bad.is_empty() {
                     report.push(
                         "RAGE packages",
                         StepStatus::Ok,
-                        format!("{} package(s), all have an RPF header", rpfs.len()),
+                        format!(
+                            "{} package(s), all with a valid RPF2/RPF3 table: {}",
+                            rpfs.len(),
+                            parsed.join("; ")
+                        ),
                     );
                 } else {
                     let note = encrypted_rpfs_note(&mut disc, &rpfs, regions.as_ref());
@@ -296,7 +382,7 @@ pub fn preflight(path: &Path) -> BootReport {
                         "RAGE packages",
                         StepStatus::Failed,
                         format!(
-                            "{} package(s) under PS3_GAME/USRDIR; {good} with a valid RPF header; {} without: {}{}",
+                            "{} package(s) under PS3_GAME/USRDIR; {good} with a valid RPF table; {} without: {}{}",
                             rpfs.len(),
                             bad.len(),
                             bad.join("; "),
@@ -456,7 +542,8 @@ pub fn preflight(path: &Path) -> BootReport {
 mod tests {
     use super::*;
     use crate::test_support::{
-        build_iso, gta_iv_disc_sector0, minimal_sfb, minimal_sfo, temp_file,
+        build_iso, gta_iv_disc_sector0, minimal_sfb, minimal_sfo, rpf2_archive, rpf3_archive,
+        temp_file,
     };
 
     fn sector0(count: u32, bounds: &[u32]) -> Vec<u8> {
@@ -602,5 +689,128 @@ mod tests {
             "{}",
             eboot_step.detail
         );
+    }
+
+    #[test]
+    fn preflight_parses_plaintext_rpf_packages() {
+        let sfb = minimal_sfb();
+        let sfo = minimal_sfo();
+        let eboot = vec![0xAAu8; 2048];
+        let rpf = rpf2_archive(&[("shader.cgb", b"vp"), ("data/x.bin", &[1, 2, 3])]);
+        let img = build_iso(&[
+            ("PS3_DISC.SFB", &sfb),
+            ("PS3_GAME/PARAM.SFO", &sfo),
+            ("PS3_GAME/USRDIR/EBOOT.BIN", &eboot),
+            ("PS3_GAME/USRDIR/test.rpf", &rpf),
+        ]);
+        let p = temp_file("plaintext-rpf-iso", &img);
+        let r = preflight(&p);
+        let _ = std::fs::remove_file(&p);
+
+        let step = |name: &str| {
+            r.steps
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing step {name}: {:?}", r.steps))
+        };
+        assert_eq!(step("disc encryption").status, StepStatus::Skipped);
+        let rpf_step = step("RAGE packages");
+        assert_eq!(rpf_step.status, StepStatus::Ok, "{}", rpf_step.detail);
+        assert_eq!(
+            rpf_step.detail,
+            "1 package(s), all with a valid RPF2/RPF3 table: TEST.RPF: RPF2, 4 entries, 2048-byte TOC at 0x800; plaintext TOC; 2 file(s) (2 binary, 0 resource, 0 compressed)"
+        );
+        // EBOOT.BIN is still a blocker, with the neutral note because the
+        // synthetic image has no sector 0 region table.
+        let eboot_step = step("EBOOT.BIN");
+        assert_eq!(eboot_step.status, StepStatus::Failed);
+        assert!(
+            eboot_step.detail.contains("no plaintext SELF/ELF header"),
+            "{}",
+            eboot_step.detail
+        );
+        assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+    }
+
+    #[test]
+    fn preflight_fails_loudly_on_encrypted_rpf_tables_and_files() {
+        let sfb = minimal_sfb();
+        let sfo = minimal_sfo();
+        let eboot = vec![0xAAu8; 2048];
+        let mut enc_toc = rpf2_archive(&[("a.bin", b"abc")]);
+        enc_toc[16..20].copy_from_slice(&0x0FFF_FFF9u32.to_be_bytes());
+        let mut enc_files = rpf3_archive(&[("b.bin", b"def")]);
+        enc_files[20..24].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+        let img = build_iso(&[
+            ("PS3_DISC.SFB", &sfb),
+            ("PS3_GAME/PARAM.SFO", &sfo),
+            ("PS3_GAME/USRDIR/EBOOT.BIN", &eboot),
+            ("PS3_GAME/USRDIR/enc.rpf", &enc_toc),
+            ("PS3_GAME/USRDIR/files.rpf", &enc_files),
+        ]);
+        let p = temp_file("encrypted-rpf-iso", &img);
+        let r = preflight(&p);
+        let _ = std::fs::remove_file(&p);
+
+        let rpf_step = r
+            .steps
+            .iter()
+            .find(|s| s.name == "RAGE packages")
+            .unwrap();
+        assert_eq!(rpf_step.status, StepStatus::Failed);
+        let d = &rpf_step.detail;
+        assert!(
+            d.contains("2 package(s) under PS3_GAME/USRDIR; 0 with a valid RPF table; 2 without"),
+            "{d}"
+        );
+        assert!(
+            d.contains("ENC.RPF: RPF2 archive has an encrypted table of contents (tag 0x0ffffff9)"),
+            "{d}"
+        );
+        assert!(
+            d.contains("FILES.RPF: RPF3: file contents are encrypted (FileDecryptionTag 0xdeadbeef)"),
+            "{d}"
+        );
+        let rule4 = "the RAGE key is not available and decryption is out of scope (CLAUDE.md rule 4)";
+        assert_eq!(d.matches(rule4).count(), 2, "{d}");
+        // The image has no region table, so no encrypted-sector note is added.
+        assert!(!d.contains("encrypted sector range"), "{d}");
+        assert!(!d.contains(NO_KEY), "{d}");
+        assert_eq!(r.failures.len(), 2, "{:?}", r.failures);
+    }
+
+    #[test]
+    fn preflight_fails_loudly_on_a_malformed_rpf_header() {
+        let sfb = minimal_sfb();
+        let sfo = minimal_sfo();
+        let eboot = vec![0xAAu8; 2048];
+        let mut bad_rpf = rpf2_archive(&[("a.bin", b"abc")]);
+        bad_rpf[8..12].copy_from_slice(&0u32.to_be_bytes()); // entry count 0
+        let img = build_iso(&[
+            ("PS3_DISC.SFB", &sfb),
+            ("PS3_GAME/PARAM.SFO", &sfo),
+            ("PS3_GAME/USRDIR/EBOOT.BIN", &eboot),
+            ("PS3_GAME/USRDIR/bad.rpf", &bad_rpf),
+        ]);
+        let p = temp_file("malformed-rpf-iso", &img);
+        let r = preflight(&p);
+        let _ = std::fs::remove_file(&p);
+
+        let rpf_step = r
+            .steps
+            .iter()
+            .find(|s| s.name == "RAGE packages")
+            .unwrap();
+        assert_eq!(rpf_step.status, StepStatus::Failed);
+        let d = &rpf_step.detail;
+        assert!(
+            d.contains("BAD.RPF: RPF2 header fields are implausible in both byte orders"),
+            "{d}"
+        );
+        assert!(
+            d.contains("1 package(s) under PS3_GAME/USRDIR; 0 with a valid RPF table; 1 without"),
+            "{d}"
+        );
+        assert_eq!(r.failures.len(), 2, "{:?}", r.failures);
     }
 }

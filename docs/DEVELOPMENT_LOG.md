@@ -577,3 +577,87 @@ image.
 - No SPU emulation, PRX/NID HLE, RSX command stream/GPU backend, threads,
   filesystem, input, audio or storage. GTA IV cannot run until those exist and
   a readable (plaintext) game image is supplied.
+
+---
+
+## 2026-12-19 — RAGE RPF2/RPF3 parser; ISO decryption declined
+
+### Request
+
+- User: "decrypt the iso then build the rpf parser".
+
+### Decryption declined
+
+- No decryption or key handling was added. The ISO is the retail GTA IV PS3
+  disc dump analysed above: the game data lies in the encrypted sector range
+  `0x69f..0x521840`, the per-disc key is not in the image, retail `EBOOT.BIN`
+  is a SELF with encrypted segments and PS3 `.rpf` archives are RAGE-encrypted.
+  `CLAUDE.md` rule 4 forbids console-security circumvention, key extraction and
+  package decryption. `ps3-boot` still reports 2 blockers on the ISO.
+
+### Changes
+
+- `crates/tombox-ps3/src/rpf.rs` (new): RPF2 (GTA IV) / RPF3 (GTA IV audio)
+  parser. Reads the plaintext header (magic, TOC size, entry count, header and
+  file decryption tags), table of contents at `0x800`, RPF2 name table or RPF3
+  name hashes, directory tree (single tree from root entry 0; cycle, shared
+  child, orphan and out-of-range checks), data extent validation against the
+  archive size and uncompressed unencrypted binary files. Big-endian (PS3) is
+  tried first, little-endian (PC) accepted when big-endian is implausible.
+  Encrypted TOC, `FileDecryptionTag` non-zero, compressed entries, RAGE
+  resource entries, RPF0/1/4+ and malformed data fail loudly. Nothing is
+  decrypted or decompressed. 15 unit tests.
+- `test_support.rs`: synthetic plaintext RPF2 (big-endian and little-endian)
+  and RPF3 archive builder.
+- `boot.rs`: the `RAGE packages` step now parses each `.rpf` with
+  `RpfHeader`/`RpfArchive` (`inspect_rpf`: 64 KiB prefix, re-read up to TOC end
+  with a 64 MiB cap, extent check against the file size) and reports version,
+  entry count and file counts; encrypted or malformed packages show the parse
+  reason. 3 new tests (plaintext RPF2 OK, encrypted TOC and `FileDecryptionTag`
+  failures, malformed header failure).
+- `bin/ps3-inspect.rs`: `--rpf <disc-path>` parses and lists an RPF2/RPF3
+  package on a disc image.
+- `lib.rs`: `rpf` module and re-exports. `shaders.rs`: error text now says
+  `.rpf` packages are not scanned yet because shader precompilation does not
+  read package contents (not because RPF parsing is missing).
+- Docs: README, CLAUDE, `docs/COMPATIBILITY.md`, `docs/TECHNICAL_DEBT.md`,
+  `docs/ARCHITECTURE.md`, `docs/PS3_RESEARCH.md`, `docs/GTA_IV_ANALYSIS.md`,
+  `docs/DECISIONS.md` (PS3-ADR-011, ADR-007 count, ADR-009 hashes) and this
+  log.
+
+### Commands and results
+
+- `cargo test --release --workspace --locked` → passes (tombox-ps3 114 unit + 4
+  integration; tombox-launcher 10 unit).
+- `ps3-boot <GTA IV ISO>` → exit 1, 2 blockers. RAGE step:
+  `[FAIL] RAGE packages: 38 package(s) under PS3_GAME/USRDIR; 0 with a valid
+  RPF table; 38 without: audio.rpf: 2553856 bytes, first bytes [19 34 22 9e],
+  entropy 7.9974 over 65536 bytes: no RPF2/RPF3 header; ...` plus the existing
+  encrypted-sector-range note ending `... decryption is out of scope (CLAUDE.md
+  rule 4)`.
+- `ps3-inspect <GTA IV ISO> --rpf PS3_GAME/USRDIR/ps3.rpf` → exit 1:
+  `PS3_GAME/USRDIR/ps3.rpf: not an RPF archive: first bytes [b6 49 af c9]`.
+- `playbox-launcher --compile-shaders <GTA IV ISO>` → exit 1, message ends
+  `.rpf packages are not scanned (shader precompilation does not read RPF
+  package contents yet)`.
+- `playbox-launcher --launch <GTA IV ISO>` → `Game cannot start: 2 blocker(s).`,
+  `Launch outcome: PreflightBlocked(2)`, exit 1.
+- `./tools/build-launcher-msi.sh` → exit 0; exe 13,281,432 bytes (SHA-256
+  `0218de0d2b664f45ac5cc2b07c45360f9c4d406de3ab268fd0715426827f8a09`), MSI
+  4,587,520 bytes (SHA-256
+  `70be826db2d92c653ede5fd6d3685fcf5ff793ac6f79e02ca4ff2e547d5987b1`); both
+  verified by `signtool verify /pa /v` with 0 errors and 0 warnings. Replaced
+  the `v0.1.0` release asset with the new signed MSI and updated the release
+  notes; copied the new signed exe to
+  `C:/Users/shyew/Downloads/PlayBox/launcher/playbox-launcher.exe`.
+
+### Remaining gaps
+
+- The RPF parser is validated with synthetic archives only: the test disc's 38
+  packages are inside the encrypted disc sector range and have no plaintext
+  RPF header. Decompression, RAGE resource extraction, RPF3 hash-to-name
+  lookup and RPF0/RPF1/RPF4+ are not implemented.
+- The retail ISO cannot be decrypted under rule 4 (per-disc key not in the
+  image; SELF and RAGE encryption on top).
+- No PS3 game has run yet: SPU emulation, PRX/NID HLE, RSX command stream/GPU
+  backend, threads, filesystem, input, audio and storage are still missing.

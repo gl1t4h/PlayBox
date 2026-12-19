@@ -44,8 +44,10 @@ PS3 port.
   (`lv2.rs`), game execution (`exec.rs`: `EBOOT.BIN` -> `run_disc`/`run_bytes`),
   RSX CgBinaryProgram parsing and GLSL 330 translation (`rsx.rs`), shader
   precompilation (`shaders.rs`: scans EBOOT.BIN and loose files, writes
-  `<vp|fp>-<sha256>.glsl` + `manifest.txt`), fail-loud boot preflight.
-  96 unit tests and 4 integration tests pass.
+  `<vp|fp>-<sha256>.glsl` + `manifest.txt`), RAGE package parser (`rpf.rs`:
+  plaintext RPF2/RPF3 header, table of contents, directory tree, data extent
+  checks and uncompressed binary files; no decryption or decompression),
+  fail-loud boot preflight. 114 unit tests and 4 integration tests pass.
 - `ps3-inspect`, `ps3-boot` and `ps3-run` binaries.
 - `crates/tombox-launcher`: Windows launcher (`playbox-launcher.exe`, eframe
   GUI + headless flags) with a saved game folder, `.iso` list, "Compile
@@ -74,8 +76,9 @@ PS3 port.
   RAGE encryption. No plaintext SELF/ELF/RPF header is present; decryption is
   out of scope (rule 4).
 - Not started: Cell SPU emulation, PRX/NID HLE, ET_DYN/PRX loading, RPF
-  parsing, RSX GPU command stream and drawing, audio, input, storage, threads
-  and filesystem syscalls.
+  entry decompression, RAGE resource extraction, shader scanning inside
+  `.rpf` packages, RSX GPU command stream and drawing, audio, input, storage,
+  threads and filesystem syscalls.
 
 ## Next steps
 
@@ -84,7 +87,9 @@ PS3 port.
    disc's payloads are encrypted and decryption is out of scope, so game
    execution and shader precompile are tested with synthetic fixtures only).
 2. Parse PRX module info and NID import/export tables; add ET_DYN/PRX loading.
-3. Add RPF2/RPF3 header parsing so shaders inside packages can be scanned.
+3. Scan uncompressed shader files inside plaintext RPF2/RPF3 packages from
+   `shaders.rs` (the parser in `rpf.rs` reads headers, trees and uncompressed
+   binary files; decompression and resource extraction are not implemented).
 4. Expand the Cell PPE interpreter (exceptions, time base, atomics, remaining
    instructions), LV2 syscalls (threads, filesystem) and start the SPU
    interpreter.

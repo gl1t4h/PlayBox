@@ -65,7 +65,7 @@ D3D12.x wrapper and RDNA2 shader translator are not reused by the PS3 path.
   encrypted/unencrypted sector ranges; `read_raw_sector` reads raw sectors.
   Diagnostic only: the reader never decrypts anything.
 
-### 2. Executable layer — parsers implemented
+### 2. Executable and package layer — parsers implemented
 
 - `sfo.rs`: `PARAM.SFO` (title, title ID, version, bootable flag, ...).
 - `elf.rs`: ELF64 big-endian `EM_PPC64` header, program headers, section
@@ -73,6 +73,15 @@ D3D12.x wrapper and RDNA2 shader translator are not reused by the PS3 path.
 - `self_file.rs`: plaintext SELF wrapper (SCE header, extended header, embedded
   ELF header, program headers, segment-info table). Encrypted or compressed
   payloads are reported, never decrypted.
+- `rpf.rs`: RAGE package (RPF2/RPF3) archives: plaintext header (magic, TOC
+  size, entry count, header/file decryption tags), table of contents at
+  `0x800`, RPF2 name table or RPF3 name hashes, directory tree validation (one
+  tree from root entry 0, no cycles or shared children), data extent checks
+  against the archive size and reads of uncompressed unencrypted binary files.
+  Big-endian (PS3) and little-endian (PC) header fields. Encrypted tables or
+  file contents, compressed entries, RAGE resource entries and malformed
+  packages fail loudly; nothing is decrypted or decompressed. Not yet: entry
+  decompression, resource extraction, RPF3 hash-to-name lookup, RPF4+.
 - Not yet: PRX module info, NID import/export tables, relocation tables.
 
 ### 3. Boot preflight — implemented
@@ -86,8 +95,10 @@ D3D12.x wrapper and RDNA2 shader translator are not reused by the PS3 path.
    unencrypted sector ranges: `Ok` when present, `Skipped` when sector 0 has a
    zero region count, `Failed` with the parse error when a non-zero table is
    malformed (diagnostic only; nothing is decrypted).
-5. Check the `.rpf` packages in `PS3_GAME/USRDIR` for plaintext RPF headers;
-   if they start in an encrypted range, the failure message says so.
+5. Parse the `.rpf` packages in `PS3_GAME/USRDIR` with the RPF2/RPF3 parser
+   (header, table of contents, tree, data extents); encrypted or malformed
+   packages fail with the reason, and if the packages start in an encrypted
+   disc range the failure message says so.
 6. Identify `PS3_GAME/USRDIR/EBOOT.BIN` (SELF, ELF or unknown payload); if it
    starts in an encrypted range, the failure message names the range.
 7. Check the executable for the execution backend: a plain ELF or plaintext
@@ -192,7 +203,8 @@ or compressed SELF payloads, `ET_DYN`/PRX modules, non-executable
   for CgBinaryProgram profile magic, translates every shader found and writes
   `<vp|fp>-<sha256>.glsl` (deduped by kind and microcode) plus `manifest.txt`.
   No shaders found, or any untranslatable shader, fails loudly and writes
-  nothing. `.rpf` packages are not scanned until an RPF parser exists.
+  nothing. `.rpf` packages are not scanned yet: the RPF parser exists in
+  `rpf.rs`, but shader precompilation does not read package contents yet.
 - Not started: RSX command buffers and method calls, resources, a host GPU
   backend (Vulkan or Direct3D 12) that compiles and draws with the GLSL, and
   presentation.
@@ -238,7 +250,7 @@ Window, input, audio, storage and timing behind host-agnostic interfaces.
 ## Data flow to "first frame" (target path)
 
 1. Open the disc image and read `PARAM.SFO`. — done
-2. Locate and parse `EBOOT.BIN` (SELF or ELF). — parsers done; the test disc payload is in the encrypted disc sector range (decryption out of scope)
+2. Locate and parse `EBOOT.BIN` (SELF or ELF) and the RPF2/RPF3 packages. — parsers done for plaintext data; the test disc payload is in the encrypted disc sector range (decryption out of scope), so the RPF parser is validated with synthetic archives only
 3. Load the ELF segments and PRX dependencies. — plain ELF64 ET_EXEC loading done; PRX dependencies not started
 4. Start the Cell PPE at the entry point with the LV2 environment. — PPE interpreter, ET_EXEC/SELF entry, LV2 syscall subset and EBOOT.BIN run (single thread) done
 5. Serve syscalls and PRX imports from HLE libraries. — LV2 subset done; PRX/NID HLE not started

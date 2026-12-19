@@ -5,8 +5,9 @@
 //! files with shader/executable extensions (`.vpo`, `.fpo`, `.cgb`, `.sprx`,
 //! `.self`, `.elf`, `.bin`, up to 16 MiB each) and looks for the big-endian
 //! CgBinaryProgram profile magic (7003 vertex, 7004 fragment). `.rpf` RAGE
-//! packages are not opened because RPF parsing/decompression is not
-//! implemented, so shaders stored only inside RPF archives are not found.
+//! packages are not opened yet (the RPF parser in `rpf.rs` reads plaintext
+//! packages, but this scanner does not read package contents), so shaders
+//! stored only inside RPF archives are not found.
 //!
 //! Every shader found is translated by [`crate::rsx`]. The cache directory
 //! receives one `<vp|fp>-<sha256>.glsl` file per distinct program (keyed by
@@ -128,7 +129,7 @@ pub fn precompile(iso: &Path, cache_dir: &Path) -> Result<PrecompileReport> {
 
     if found.is_empty() {
         return Err(Error::Unsupported(format!(
-            "no RSX shader programs found on this disc: scanned {scanned_inputs} input(s) for CgBinaryProgram profiles 7003/7004 ({}); .rpf packages are not scanned because RPF package parsing is not implemented",
+            "no RSX shader programs found on this disc: scanned {scanned_inputs} input(s) for CgBinaryProgram profiles 7003/7004 ({}); .rpf packages are not scanned (shader precompilation does not read RPF package contents yet)",
             notes.join("; ")
         )));
     }
@@ -293,7 +294,10 @@ mod tests {
         let err = precompile(&path, &cache).unwrap_err().to_string();
         let _ = fs::remove_file(&path);
         assert!(err.contains("no RSX shader programs found"), "{err}");
-        assert!(err.contains("RPF package parsing is not implemented"), "{err}");
+        assert!(
+            err.contains("shader precompilation does not read RPF package contents yet"),
+            "{err}"
+        );
         assert!(err.contains("EBOOT.BIN"), "{err}");
         assert!(!cache.exists(), "cache dir must not be created on failure");
     }

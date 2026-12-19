@@ -1,6 +1,6 @@
 //! Test-only fixture builders: hand-assembled PowerPC64 PS3 programs,
 //! plaintext SELF wrappers, PARAM.SFO, PS3_DISC.SFB, minimal ISO9660 disc
-//! images and CgBinaryProgram shader blobs.
+//! images, RAGE package (RPF2/RPF3) archives and CgBinaryProgram shader blobs.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -322,6 +322,169 @@ pub fn build_iso(files: &[(&str, &[u8])]) -> Vec<u8> {
         }
     }
     img
+}
+
+// ----- RAGE package (RPF2 / RPF3) archive builder ---------------------------
+
+fn put_u32_order(b: &mut [u8], o: usize, v: u32, little_endian: bool) {
+    if little_endian {
+        b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    } else {
+        b[o..o + 4].copy_from_slice(&v.to_be_bytes());
+    }
+}
+
+/// Placeholder name hash for the RPF3 test builder (not GTA's hash).
+fn rpf_name_hash(name: &str) -> u32 {
+    let mut h = 5381u32;
+    for b in name.bytes() {
+        h = h.wrapping_mul(33) ^ b as u32;
+    }
+    h
+}
+
+/// Build a plaintext, uncompressed RPF2/RPF3 archive with a directory tree
+/// derived from the paths. RPF2 carries a name table; RPF3 carries synthetic
+/// 32-bit name hashes.
+fn build_rpf(magic: &[u8; 4], little_endian: bool, files: &[(&str, &[u8])]) -> Vec<u8> {
+    struct Node {
+        name: String,
+        children: Vec<usize>,
+        data: Option<Vec<u8>>,
+    }
+    let mut nodes: Vec<Node> = vec![Node {
+        name: "root".into(),
+        children: Vec::new(),
+        data: None,
+    }];
+    for (path, bytes) in files {
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        assert!(!parts.is_empty());
+        let mut cur = 0usize;
+        for part in &parts[..parts.len() - 1] {
+            let found = nodes[cur]
+                .children
+                .iter()
+                .copied()
+                .find(|&c| nodes[c].data.is_none() && nodes[c].name == *part);
+            cur = match found {
+                Some(c) => c,
+                None => {
+                    let i = nodes.len();
+                    nodes.push(Node {
+                        name: part.to_string(),
+                        children: Vec::new(),
+                        data: None,
+                    });
+                    nodes[cur].children.push(i);
+                    i
+                }
+            };
+        }
+        let i = nodes.len();
+        nodes.push(Node {
+            name: parts[parts.len() - 1].to_string(),
+            children: Vec::new(),
+            data: Some(bytes.to_vec()),
+        });
+        nodes[cur].children.push(i);
+    }
+
+    // TOC order: root = 0; every directory's children are contiguous.
+    let n = nodes.len();
+    let mut order: Vec<usize> = vec![0];
+    let mut ranges: Vec<(u32, u32)> = vec![(0, 0); n];
+    let mut queue: Vec<usize> = vec![0];
+    let mut qi = 0;
+    while qi < queue.len() {
+        let d = queue[qi];
+        qi += 1;
+        let start = order.len() as u32;
+        for &c in &nodes[d].children {
+            order.push(c);
+            if nodes[c].data.is_none() {
+                queue.push(c);
+            }
+        }
+        ranges[d] = (start, nodes[d].children.len() as u32);
+    }
+    assert_eq!(order.len(), n);
+
+    // Name table (RPF2 only).
+    let mut names: Vec<u8> = Vec::new();
+    let mut name_off: Vec<u32> = vec![0; n];
+    for (new_idx, &node) in order.iter().enumerate() {
+        name_off[new_idx] = names.len() as u32;
+        names.extend_from_slice(nodes[node].name.as_bytes());
+        names.push(0);
+    }
+    let entries_bytes = n * 16;
+    let is_rpf2 = magic == b"RPF2";
+    let toc_min = entries_bytes + if is_rpf2 { names.len() } else { 0 };
+    let toc_size = toc_min.next_multiple_of(16).max(2048);
+    let data_start = (0x800 + toc_size).next_multiple_of(0x800);
+
+    // Data offsets: every file starts on a 0x800 boundary.
+    let mut file_off: Vec<Option<u32>> = vec![None; n];
+    let mut cursor = data_start;
+    for (new_idx, &node) in order.iter().enumerate() {
+        if let Some(d) = &nodes[node].data {
+            file_off[new_idx] = Some(cursor as u32);
+            cursor += d.len().next_multiple_of(0x800);
+        }
+    }
+    let total = cursor.max(0x800 + toc_size);
+    let mut out = vec![0u8; total];
+    out[0..4].copy_from_slice(magic);
+    put_u32_order(&mut out, 4, toc_size as u32, little_endian);
+    put_u32_order(&mut out, 8, n as u32, little_endian);
+    put_u32_order(&mut out, 12, 0, little_endian);
+    put_u32_order(&mut out, 16, 0, little_endian);
+    put_u32_order(&mut out, 20, 0, little_endian);
+    for (new_idx, &node) in order.iter().enumerate() {
+        let base = 0x800 + new_idx * 16;
+        let d0 = if is_rpf2 {
+            name_off[new_idx]
+        } else {
+            rpf_name_hash(&nodes[node].name)
+        };
+        let (d1, d2, d3);
+        if let Some(data) = &nodes[node].data {
+            let off = file_off[new_idx].unwrap();
+            d1 = data.len() as u32;
+            d2 = off;
+            d3 = data.len() as u32; // uncompressed binary entry
+            out[off as usize..off as usize + data.len()].copy_from_slice(data);
+        } else {
+            let (start, count) = ranges[node];
+            d1 = 0; // directory flags
+            d2 = 0x8000_0000 | start;
+            d3 = count;
+        }
+        put_u32_order(&mut out, base, d0, little_endian);
+        put_u32_order(&mut out, base + 4, d1, little_endian);
+        put_u32_order(&mut out, base + 8, d2, little_endian);
+        put_u32_order(&mut out, base + 12, d3, little_endian);
+    }
+    if is_rpf2 {
+        out[0x800 + entries_bytes..0x800 + entries_bytes + names.len()].copy_from_slice(&names);
+    }
+    out
+}
+
+/// Plaintext big-endian RPF2 archive (GTA IV) with the given files.
+pub fn rpf2_archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+    build_rpf(b"RPF2", false, files)
+}
+
+/// Plaintext little-endian RPF2 archive (PC layout).
+pub fn rpf2_archive_le(files: &[(&str, &[u8])]) -> Vec<u8> {
+    build_rpf(b"RPF2", true, files)
+}
+
+/// Plaintext big-endian RPF3 archive (GTA IV audio) with hashed names.
+pub fn rpf3_archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+    build_rpf(b"RPF3", false, files)
 }
 
 // ----- CgBinaryProgram shader blobs -----------------------------------------
