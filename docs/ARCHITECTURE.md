@@ -81,7 +81,9 @@ D3D12.x wrapper and RDNA2 shader translator are not reused by the PS3 path.
 3. Parse `PS3_GAME/PARAM.SFO`.
 4. Check the `.rpf` packages in `PS3_GAME/USRDIR` for RPF headers.
 5. Identify `PS3_GAME/USRDIR/EBOOT.BIN` (SELF, ELF or unknown payload).
-6. Name the missing execution backend.
+6. Check the executable for the execution backend: a plain ELF or plaintext
+   SELF `ET_EXEC` is Ok; `ET_DYN`/PRX modules and unreadable executables fail
+   loudly with the reason.
 
 The preflight never claims a game can run when a required layer is missing.
 
@@ -95,9 +97,13 @@ The preflight never claims a game can run when a required layer is missing.
   update forms), D-form floating-point loads/stores and basic arithmetic/
   compare/conversion, and `mfspr`/`mtspr` for LR, CTR and XER.
 - `Ppc64::load_elf`: loads plain ELF64 PPC64 `ET_EXEC` `PT_LOAD` segments,
-  maps a 1 MiB stack and sets PC to the entry point. `ET_DYN`/PRX files are
+  maps a 1 MiB stack and sets PC to the entry point. `load_self`: loads a
+  plaintext SELF wrapper around an `ET_EXEC` ELF. `ET_DYN`/PRX files are
   rejected until relocation and a module layer exist.
-- Fail-loud gaps: `sc` (no LV2 system layer), privileged instructions
+- `sc` (syscall) dispatches to the LV2 subset in `lv2.rs` with the syscall
+  number in r11 and arguments in r3-r10; the result goes to r3. `run()` stops
+  when a process/thread exit syscall sets the exit code.
+- Fail-loud gaps: `sc` outside the LV2 subset, privileged instructions
   (`mfmsr`, `mtmsr`, `rfi`, TLB ops), atomic reservations, time base, other
   SPRs, `dcbz`, `fres`/`frsqrte`, indexed FP loads/stores, FP `Rc=1`,
   `lmw`/`stmw`, non-default FPSCR rounding for arithmetic, invalid forms
@@ -108,10 +114,43 @@ The preflight never claims a game can run when a required layer is missing.
   truncating `SINGLE` conversion.
 - SPUs: separate ISA interpreter or JIT, local store, channels, MFC — not
   started.
-- LV2 syscalls: threads, memory, synchronization, timers, filesystem, process —
-  not started.
 - Test ELF: `crates/tombox-ps3/tests/fixtures/ppc64-sum.elf` (17 instructions)
   runs on the interpreter; see `ps3-run`.
+
+### 4a. LV2 system layer — small subset
+
+`lv2.rs` implements a fail-loud subset of LV2 syscalls (numbers from psdevwiki
+"LV2 Functions and Syscalls" and RPCS3's syscall table):
+
+| No. | Syscall | Behaviour |
+|---|---|---|
+| 1 | `sys_process_getpid` | returns 1 |
+| 3, 22, 26 | process exit | records the exit code and stops the CPU |
+| 41 | `sys_ppu_thread_exit` | records the exit code and stops the CPU |
+| 141, 142 | `sys_timer_usleep`, `sys_timer_sleep` | host sleep |
+| 144 | `sys_time_get_timezone` | writes 0 and 0 |
+| 145 | `sys_time_get_current_time` | host UTC seconds and nanoseconds |
+| 147 | `sys_time_get_timebase_frequency` | returns 79,800,000 |
+| 149 | `sys_time_get_system_time` | microseconds since start |
+| 348, 349 | `sys_memory_allocate`, `sys_memory_free` | 64 KiB-aligned user heap at `0x2000_0000` (64 MiB); free removes the record only |
+| 402 | `sys_tty_read` | reports 0 bytes read |
+| 403 | `sys_tty_write` | appends bytes to the TTY buffer (4 MiB cap) |
+
+Errors use 32-bit `CELL_E*` codes in r3 (`CELL_EINVAL`, `CELL_ENOMEM`,
+`CELL_EFAULT`). Every other syscall fails loudly with the number and the first
+arguments. Threads, synchronization, SPU, filesystem, PRX and RSX syscalls are
+not implemented.
+
+### 4b. Game execution — `exec.rs`
+
+`run_disc(iso, max_steps)` opens the disc, reads `PS3_GAME/USRDIR/EBOOT.BIN`
+(limit 64 MiB), loads it with `load_executable` (plain ELF or plaintext SELF)
+and runs it on the PPE interpreter with the LV2 subset. `run_bytes` does the
+same for bytes. `RunReport` reports the executable format, instructions
+executed, PC at stop, TTY output and `RunStop::Exited(code)` or
+`RunStop::StepLimit`. The default limit is 50,000,000 instructions. Encrypted
+or compressed SELF payloads, `ET_DYN`/PRX modules, non-executable
+`EBOOT.BIN` files and unknown syscalls fail loudly.
 
 ### 5. PRX / NID system-library layer — not started
 
@@ -119,11 +158,29 @@ The preflight never claims a game can run when a required layer is missing.
 - Resolve `(module, NID)` imports against high-level reimplementations.
 - Fail loudly on unknown NIDs.
 
-### 6. RSX GPU backend — not started
+### 6. RSX GPU backend — shader translation implemented; command stream not started
 
-- Decode RSX command buffers and method calls.
-- Map RSX resources and shaders to a host backend (Vulkan or Direct3D 12).
-- Translate RSX shader programs.
+- `rsx.rs`: parses big-endian CgBinaryProgram shader blobs (profiles 7003
+  vertex and 7004 fragment: 32-byte header, profile domain header, RSX/NV47
+  microcode) and translates a documented opcode subset to GLSL 330 text:
+  vertex vector/scalar arithmetic, dot products, compares, min/max/frac/floor
+  and basic scalar ops; fragment arithmetic, dot products, compares, LRP,
+  RCP/RSQ/EX2/LG2, SIN/COS, DIV, swizzles, negate, abs, write masks, scale,
+  saturate, precision clamps and inline 4-lane constants. Texture fetches
+  (TEX/TXP/TXD/TXB/TXL), KIL, packs/unpacks, derivatives, flow control, fp16
+  registers, condition-code registers, indexed constant reads, vertex
+  branches/calls and other unsupported opcodes fail loudly with the opcode
+  name and instruction index. The translator emits GLSL text only; it does
+  not compile or draw with it.
+- `shaders.rs`: `precompile(iso, cache_dir)` scans `EBOOT.BIN` (up to 64 MiB)
+  and loose `.vpo .fpo .cgb .sprx .self .elf .bin` files (up to 16 MiB each)
+  for CgBinaryProgram profile magic, translates every shader found and writes
+  `<vp|fp>-<sha256>.glsl` (deduped by kind and microcode) plus `manifest.txt`.
+  No shaders found, or any untranslatable shader, fails loudly and writes
+  nothing. `.rpf` packages are not scanned until an RPF parser exists.
+- Not started: RSX command buffers and method calls, resources, a host GPU
+  backend (Vulkan or Direct3D 12) that compiles and draws with the GLSL, and
+  presentation.
 
 ### 7. Host services — not started
 
@@ -136,12 +193,19 @@ Window, input, audio, storage and timing behind host-agnostic interfaces.
 - saves a game folder and selected ISO in `%APPDATA%\PlayBox\launcher.conf`
   and scans the folder for direct-child `.iso` files;
 - calls `tombox_ps3::shaders::precompile` for "Compile Shaders Now" and for
-  the "compile shaders on launch" option; that entry point validates the disc
-  and fails loudly until an RSX shader translator exists;
+  the "compile shaders on launch" option and writes the GLSL cache and
+  manifest to `%LOCALAPPDATA%\PlayBox\shader-cache`; a shader step that fails
+  stops the launch and shows the error;
 - calls `tombox_ps3::boot::preflight` on launch and shows its real steps and
-  blockers; it does not start a game because no execution backend exists;
+  blockers; when the preflight passes it calls `tombox_ps3::run_disc` (50
+  million instruction limit) and logs TTY output, instruction count and
+  `GameExited { code, steps }` or `RunLimitReached { steps }`, or
+  `ExecutionFailed` with the error;
 - is packaged as a per-user x64 MSI (WiX v6, `WixUI_InstallDir`, so the user
-  can choose the install folder) by `tools/build-launcher-msi.sh`.
+  can choose the install folder) by `tools/build-launcher-msi.sh`, which signs
+  the exe and the MSI with `tools/sign-artifact.sh` using the self-signed
+  `CN=PlayBox` certificate created and trusted by
+  `tools/create-self-signed-cert.sh`.
 
 ## Design rules
 
@@ -161,6 +225,6 @@ Window, input, audio, storage and timing behind host-agnostic interfaces.
 1. Open the disc image and read `PARAM.SFO`. — done
 2. Locate and parse `EBOOT.BIN` (SELF or ELF). — parsers done; test disc payload is filler
 3. Load the ELF segments and PRX dependencies. — plain ELF64 ET_EXEC loading done; PRX dependencies not started
-4. Start the Cell PPE at the entry point with the LV2 environment. — PPE interpreter and ET_EXEC entry done; LV2 environment not started
-5. Serve syscalls and PRX imports from HLE libraries. — not started
-6. Initialize the RSX GPU backend and present the first frame. — not started
+4. Start the Cell PPE at the entry point with the LV2 environment. — PPE interpreter, ET_EXEC/SELF entry, LV2 syscall subset and EBOOT.BIN run (single thread) done
+5. Serve syscalls and PRX imports from HLE libraries. — LV2 subset done; PRX/NID HLE not started
+6. Initialize the RSX GPU backend and present the first frame. — CgBinaryProgram to GLSL 330 text translation done; command stream, host GPU backend and presentation not started

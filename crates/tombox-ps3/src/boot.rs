@@ -8,7 +8,7 @@
 //! required CPU/GPU layer does not exist.
 
 use crate::disc::DiscImage;
-use crate::elf::ElfFile;
+use crate::elf::{ElfFile, ET_DYN};
 use crate::self_file::SelfFile;
 use crate::sfo::ParamSfo;
 use crate::entropy;
@@ -217,6 +217,7 @@ pub fn preflight(path: &Path) -> BootReport {
     // EBOOT.BIN
     let eboot_path = "PS3_GAME/USRDIR/EBOOT.BIN";
     let mut executable_parsed = false;
+    let mut executable_et_dyn = false;
     match disc.stat(eboot_path) {
         Ok(info) if info.is_dir => report.push(
             "EBOOT.BIN",
@@ -228,6 +229,7 @@ pub fn preflight(path: &Path) -> BootReport {
                 if prefix.len() >= 4 && &prefix[0..4] == b"\x7fELF" {
                     match ElfFile::parse(&prefix) {
                         Ok(elf) => {
+                            executable_et_dyn = elf.header.e_type == ET_DYN;
                             report.push(
                                 "EBOOT.BIN",
                                 StepStatus::Ok,
@@ -285,6 +287,7 @@ pub fn preflight(path: &Path) -> BootReport {
                                     format!("{detail}; payload is zlib-compressed (decompression is not implemented yet)"),
                                 );
                             } else {
+                                executable_et_dyn = eh.e_type == ET_DYN;
                                 report.push(
                                     "EBOOT.BIN",
                                     StepStatus::Ok,
@@ -320,11 +323,19 @@ pub fn preflight(path: &Path) -> BootReport {
 
     // Execution backend
     if executable_parsed {
-        report.push(
-            "execution backend",
-            StepStatus::Failed,
-            "TomBox's native x86-64 execution model does not apply to PS3: the Cell PPE is big-endian PowerPC64 (EM_PPC64) and the SPUs use a separate ISA. This port has a Cell PPE interpreter for plain ELF64 PPC64 code, but no SPU emulation, no LV2 syscall layer, no PRX/NID resolver and no RSX GPU backend yet.",
-        );
+        if executable_et_dyn {
+            report.push(
+                "execution backend",
+                StepStatus::Failed,
+                "EBOOT.BIN is an ET_DYN/PRX module: PRX relocation, NID import resolution and module linking are not implemented; only ET_EXEC executables can run",
+            );
+        } else {
+            report.push(
+                "execution backend",
+                StepStatus::Ok,
+                "plain ET_EXEC executable: the Cell PPE interpreter (ppc.rs), LV2 syscall subset (lv2.rs) and ELF/plaintext-SELF loader (exec.rs) are implemented. Not implemented: SPU emulation, PRX/NID libraries and RSX GPU rendering; shaders can be translated to GLSL offline (shaders.rs) but nothing draws them yet",
+            );
+        }
     } else {
         report.push(
             "execution backend",

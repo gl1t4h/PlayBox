@@ -5,7 +5,9 @@ PlayBox Launcher\par
 \par
 PlayBox is an interoperability research project. It does not include game data or console keys.\par
 \par
-The launcher saves a game folder, scans it for PS3 ISO images, runs the shader precompilation step on request or right before launch, and runs the runtime's boot preflight on launch. Game execution and RSX shader translation are not implemented in this build; the launcher reports those blockers and does not start a game.\par
+The launcher saves a game folder, scans it for PS3 ISO images, runs RSX shader precompilation (CgBinaryProgram to GLSL cache) on request or right before launch, and on launch runs the boot preflight and executes a plaintext EBOOT.BIN (plain ELF or plaintext SELF, ET_EXEC) on the Cell PPE interpreter with an LV2 syscall subset. SPU emulation, PRX/NID libraries and RSX GPU drawing are not implemented; unsupported programs fail with an explicit error.\par
+\par
+The launcher executable and this installer are signed with a self-signed PlayBox code-signing certificate. Windows shows the publisher as PlayBox only on PCs that trust that certificate; other PCs show an unknown publisher.\par
 \par
 This software is provided as-is, without warranty of any kind.\par
 }

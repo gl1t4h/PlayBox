@@ -190,4 +190,184 @@ that reports "launched" without an execution backend (fake progress);
 per-machine MSI (needs elevation; per-user still allows any writable folder).
 
 **Risks.** No shader compilation or game execution yet; the MSI is unsigned;
-the GUI controls have no automated interaction test.
+the GUI controls have no automated interaction test. (Superseded by
+PS3-ADR-007, PS3-ADR-008 and PS3-ADR-009: game execution, RSX shader
+translation and code signing are now implemented.)
+
+---
+
+## PS3-ADR-007 — Game execution: EBOOT.BIN on the PPE interpreter with an LV2 syscall subset
+
+**Date:** 2026-12-18
+
+**Problem.** The launcher could run the boot preflight but never executed a
+game. The user asked to implement game execution. There is no SPU emulation,
+no PRX/NID library layer and no RSX backend, and the test disc's `EBOOT.BIN`
+is filler, so there is no real PS3 executable to test with.
+
+**Evidence.** PS3 `sc` passes the syscall number in r11 and arguments in
+r3-r10, returns the result in r3, and reports errors as 32-bit `CELL_E*` codes
+(psdevwiki "LV2 Functions and Syscalls", RPCS3 syscall table). The PPE
+interpreter and plain ELF64/SELF plaintext loaders already existed.
+
+**Options.**
+1. Keep reporting "execution not implemented".
+2. Load `PS3_GAME/USRDIR/EBOOT.BIN` (plain ELF64 or plaintext SELF `ET_EXEC`),
+   implement a small fail-loud LV2 syscall subset and run the program on the
+   PPE interpreter until exit or an instruction limit.
+3. Wait for the SPU, PRX and RSX layers before running anything.
+
+**Decision.** Option 2. `lv2.rs` implements syscalls 1, 3, 22, 26, 41, 141,
+142, 144, 145, 147, 149, 348, 349, 402 and 403 (pid, exit, sleep, time,
+64 KiB-aligned 64 MiB heap at `0x2000_0000`, TTY read/write) with `CELL_E*`
+errors in r3; any other syscall fails loudly with its number and arguments.
+`Ppc64::load_elf` was refactored so `load_self` accepts a plaintext SELF
+wrapper. `exec.rs` provides `load_executable`, `run_bytes` and `run_disc`
+(64 MiB executable limit, default 50,000,000 instructions) and returns
+`RunReport { executable, steps, pc, stop, tty_output }` with
+`RunStop::Exited(code)` or `RunStop::StepLimit`. The launcher runs it after a
+passing preflight and exits with the game exit code (low 8 bits) on
+`GameExited`.
+
+**Rejected.** Option 1 leaves the requested feature missing. Option 3 blocks
+progress with no way to test execution; option 2 keeps every missing layer
+loud (PRX/`ET_DYN`, encrypted/compressed SELF, unknown syscalls, SPU code).
+
+**Risks.** Execution is tested only with synthetic ISO, ELF and SELF fixtures
+(hello program, TTY output, exit code, memory alloc/free, step limit, error
+cases). Real PS3 titles will hit PRX/NID imports, threads, filesystem syscalls
+and SPU code immediately and stop with explicit errors. There is one emulated
+thread and no unmap on `sys_memory_free`.
+
+**Tests.** 8 unit tests in `exec.rs`, LV2 unit tests and the updated `ppc.rs`
+syscall test; launcher tests `launch_runs_bootable_iso_until_the_program_exits`,
+`compile_on_launch_succeeds_and_then_runs_the_game` and
+`launch_reports_execution_failure_for_a_bad_eboot`. Workspace
+`cargo test --release --workspace --locked` passes (tombox-ps3: 83 unit + 4
+integration; tombox-launcher: 10).
+
+---
+
+## PS3-ADR-008 — RSX shader translation: CgBinaryProgram subset to GLSL 330 text cache
+
+**Date:** 2026-12-18
+
+**Problem.** The launcher has a shader step ("Compile Shaders Now" and
+"compile shaders on launch") that always failed because no RSX shader parser,
+translator or cache writer existed. The user asked to implement RSX shader
+translation. There is no RSX command stream decoder, no host GPU backend and
+no real shader blob on the test disc (EBOOT.BIN and all `.rpf` files are
+filler).
+
+**Evidence.** PS3 shaders are compiled by Sony's Cg compiler into
+CgBinaryProgram blobs (profiles 7003 `sce_vp_rsx` vertex and 7004
+`sce_fp_rsx` fragment) with a big-endian header and RSX/NV47 microcode:
+16-byte instructions plus an inline 16-byte constant after instructions that
+read one (public documentation and RPCS3's `CgBinaryProgram.h`,
+`RSXVertexProgram.h`, `RSXFragmentProgram.h`).
+
+**Options.**
+1. Keep failing loudly with "not implemented".
+2. Parse CgBinaryProgram 7003/7004, translate a documented opcode subset to
+   GLSL 330 text, write a content-addressed cache plus manifest, fail loudly
+   for everything outside the subset, and guess nothing about RPF packages.
+3. Emit SPIR-V or draw directly in a full RSX renderer immediately.
+
+**Decision.** Option 2. `rsx.rs` parses the container (strict end-flag and
+instruction-count checks) and translates the supported vertex/fragment
+subsets to GLSL 330; unsupported opcodes and features fail with the opcode
+name and instruction index. `shaders.rs::precompile` scans `EBOOT.BIN`
+(≤64 MiB) and loose `.vpo .fpo .cgb .sprx .self .elf .bin` files (≤16 MiB
+each) for the profile magic, translates every shader before writing, and
+writes `<vp|fp>-<sha256>.glsl` (deduped by kind + microcode) plus
+`manifest.txt` into the cache directory. No shaders found (or any failure)
+returns an explicit error and writes nothing; `.rpf` files are not scanned
+because RPF parsing is not implemented. The launcher logs counts, notes and
+manifest path.
+
+**Rejected.** Option 1 leaves the feature absent. Option 3 needs an RSX
+command stream and GPU backend that do not exist; GLSL text is inspectable
+and testable without a GPU, and SPIR-V/Vulkan can consume it later.
+
+**Risks.** The translator subset omits texture fetches (TEX/TXP/TXD/TXB/TXL),
+KIL, packs/unpacks, derivatives, flow control, fp16 registers, condition
+codes, indexed constant reads, vertex branches/calls and other opcodes; real
+game shaders will hit these. Fragment COL0/COL1 are clamped to [0, 1];
+texcoord 2D/point-sprite masks are not applied. The cache holds GLSL text
+only: nothing compiles, links or draws it yet. Validation uses synthetic
+CgBinaryProgram blobs (tests in `rsx.rs` and `shaders.rs`), not real game
+shaders. The test disc still fails the shader step with "no RSX shader
+programs found" because its EBOOT.BIN is filler and `.rpf` is not scanned.
+
+**Tests.** `rsx.rs` unit tests (container parsing, vertex/fragment decoding,
+translation, loud errors), 5 `shaders.rs` tests (scan + write cache,
+duplicate dedup, no shaders, untranslatable shader, missing disc) and
+`compile_on_launch_succeeds_and_then_runs_the_game` in the launcher.
+
+---
+
+## PS3-ADR-009 — Sign the launcher exe and MSI with a self-signed code-signing certificate
+
+**Date:** 2026-12-18
+
+**Problem.** The user asked to sign the MSI. The project has no CA-issued
+code-signing certificate. Windows only shows a publisher name for a
+self-signed certificate on PCs that trust it.
+
+**Evidence.** `signtool.exe` (Windows SDK 10.0.26100.0), openssl 3.5.9 (Git for
+Windows), the .NET Framework `csc.exe` and `certutil.exe` are installed. On
+this PC Windows PowerShell hangs at startup (even `Write-Output hi`), so a
+PowerShell certificate script cannot run here. Adding a certificate to the
+CurrentUser Root store always shows a Windows security confirmation dialog,
+also the setup is interactive.
+
+**Options.**
+1. Leave the artifacts unsigned.
+2. Buy or obtain a CA-issued certificate.
+3. Self-signed `CN=PlayBox` code-signing certificate in the current user's
+   stores, sign exe and MSI with SHA-256 and an RFC 3161 timestamp, publish
+   the public certificate in the repository, and document that other PCs
+   must trust it (or use their own certificate).
+
+**Decision.** Option 3. `tools/create-self-signed-cert.sh` generates an
+RSA-3072 SHA-256 certificate (`CN=PlayBox`, codeSigning EKU, digitalSignature
+only, 3 years) with openssl, exports the public DER to
+`installer/playbox-codesign.cer`, and uses `tools/CertStoreTool.cs` (compiled
+with `csc.exe` in a temporary folder) to add the certificate and private key
+to `CurrentUser\My` and the public certificate to `CurrentUser\Root` and
+`CurrentUser\TrustedPublisher`. It also supports `status`, `trust` and
+`remove`; the private key stays in the user's key store and is not written to
+the repository. `tools/sign-artifact.sh` runs
+`signtool sign /fd sha256 /td sha256 /tr <timestamp> /n PlayBox` (or
+`/sha1 $PLAYBOX_SIGN_CERT_SHA1`) and `signtool verify /pa /v`;
+`PLAYBOX_SKIP_SIGN=1` skips signing with a warning.
+`tools/build-launcher-msi.sh` builds the release exe, signs it before WiX
+packages it, builds the MSI and signs the MSI.
+
+**Rejected.** Option 1 does not meet the request. Option 2 is not available
+in this environment. A LocalMachine root install was not chosen because it
+affects all users and needs administrator rights; the current-user stores are
+reversible with the `remove` command.
+
+**Risks.** A self-signed certificate proves only that the artifacts carry the
+same PlayBox key; it is not a statement by a public CA. Other PCs show
+"Unknown publisher" (SmartScreen may warn) until the user trusts
+`installer/playbox-codesign.cer` in the current user's Root and
+TrustedPublisher stores. If the private key is lost the certificate cannot be
+replaced without generating a new one and re-signing. The PowerShell script
+`tools/create-self-signed-cert.ps1` was replaced by the bash/C# tool because
+PowerShell hangs on this PC.
+
+**Tests.** `./tools/create-self-signed-cert.sh` → certificate thumbprint
+`DEC177E31D2FA2CA963E809B420E9711B8EE5317` in `CurrentUser\My` with private
+key, `Root` and `TrustedPublisher` present (`status` exits 0).
+`./tools/build-launcher-msi.sh` → exe (13,248,152 bytes, SHA-256
+`438ed1ff186a53d59f782a6d368ad8aa3acb6613b7f18a1d37deba7715da202c`) and MSI
+(4,571,136 bytes, SHA-256
+`e910638712841c4c2dddad70929f8e09344e336b082258b1f2949f1bad9728d2`) both
+verified by `signtool verify /pa /v` with 0 errors and a DigiCert RFC 3161
+timestamp. Silent install to a chosen folder installed the signed exe
+(`signtool verify /pa` passes, `--version` = 0.1.0); uninstall exited 0 and
+removed the exe and product registration (leftover shortcut and HKCU key on
+this PC are caused by a stale registration from an earlier test install, see
+`docs/TECHNICAL_DEBT.md`).

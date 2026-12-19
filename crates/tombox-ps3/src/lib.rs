@@ -13,26 +13,41 @@
 //! * [`boot`] — fail-loud boot preflight: name the missing platform layer
 //!   instead of pretending a game can run.
 //! * [`ppc`] — Cell PPE interpreter (64-bit big-endian PowerPC) for plain
-//!   ELF64 PPC64 code. Unsupported instructions and missing system layers fail
-//!   loudly.
-//! * [`shaders`] — RSX shader precompilation entry point. Fails loudly until
-//!   an RSX shader translator exists.
+//!   ELF64 PPC64 code. Unsupported instructions fail loudly.
+//! * [`lv2`] — LV2 syscall subset (process id/exit, TTY write, time, sleeps,
+//!   user memory allocation). Other syscalls fail loudly.
+//! * [`exec`] — game execution: load `EBOOT.BIN` (plain ELF or plaintext
+//!   SELF) from a disc image and run it until exit or the step limit.
+//! * [`rsx`] — CgBinaryProgram (RSX vertex/fragment microcode) parser and
+//!   GLSL 330 translator for the documented opcode subset.
+//! * [`shaders`] — RSX shader precompilation: scan a disc for CgBinaryProgram
+//!   blobs, translate them and write a GLSL shader cache.
 //!
 //! Every parser is bounds-checked and zero-dependency.
 
 pub mod boot;
 pub mod disc;
 pub mod elf;
+pub mod exec;
+pub mod lv2;
 pub mod ppc;
+pub mod rsx;
 pub mod self_file;
 pub mod shaders;
+mod sha256;
+#[cfg(test)]
+mod test_support;
 pub mod sfo;
 
 pub use disc::{DiscImage, Entry, Extent, FileInfo, FsKind};
 pub use elf::{ElfFile, ElfHeader, ProgramHeader, SectionHeader};
+pub use exec::{run_bytes, run_disc, RunReport, RunStop};
+pub use lv2::Lv2;
 pub use ppc::{Memory, Ppc64};
+pub use rsx::{CgShader, ShaderKind, TranslatedShader};
 pub use self_file::{SceHeader, SegmentInfo, SelfFile, SelfHeader};
 pub use sfo::{ParamSfo, SfoEntry, SfoValue};
+pub use shaders::PrecompileReport;
 
 use std::fmt;
 

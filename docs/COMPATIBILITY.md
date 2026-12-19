@@ -11,19 +11,20 @@ compiles, unit-tested, integration-tested, verified against the target.
 | PARAM.SFO | implemented, unit-tested, run on GTA IV disc | observed + documented | 12 entries parsed on test disc |
 | ELF64 big-endian PPC64 | implemented, unit-tested | documented | header, program headers, section headers; synthetic fixture only |
 | SELF wrapper (plaintext headers) | implemented, unit-tested | documented | no decryption or decompression; synthetic fixture only |
-| Boot preflight | implemented, run on GTA IV disc | observed | fails loudly; exit code 1 on test disc |
+| Boot preflight | implemented, run on GTA IV disc | observed | fails loudly; exit code 1 on test disc; execution backend step is Ok for ET_EXEC, Failed for ET_DYN/PRX or unreadable EBOOT.BIN |
 | RAGE RPF2/RPF3 packages | not started | documented | test disc payloads are filler, cannot validate |
 | PRX module info / NID tables | not started | documented | |
 | ELF64 `ET_EXEC` loader | implemented, unit-tested | documented | maps `PT_LOAD` segments and a 1 MiB stack; `ET_DYN`/PRX rejected |
-| Cell PPE interpreter (PPC64 big-endian, integer/FP subset) | implemented, unit-tested, runs small test ELF | documented | unsupported instructions/forms, SPRs, traps, non-default FP rounding for arithmetic and `sc` fail loudly; `stfs` truncates like the ISA; FPSCR exception flags and alignment exceptions not modelled |
+| Cell PPE interpreter (PPC64 big-endian, integer/FP subset) | implemented, unit-tested, runs small test ELF | documented | unsupported instructions/forms, SPRs, traps, non-default FP rounding for arithmetic and `sc` outside the LV2 subset fail loudly; `sc` dispatches to `lv2.rs`; `stfs` truncates like the ISA; FPSCR exception flags and alignment exceptions not modelled |
+| Game execution (`exec.rs`) | implemented, unit-tested on synthetic ISO, ELF and SELF | documented | loads `PS3_GAME/USRDIR/EBOOT.BIN` (plain ELF64 or plaintext SELF, `ET_EXEC`), runs on the PPE interpreter with the LV2 subset; 64 MiB loader limit; 50,000,000-step default limit; stops on exit syscall or step limit; encrypted/compressed SELF, PRX/`ET_DYN`, unknown syscalls fail loudly; one thread |
 | Cell SPU | not started | documented | |
-| LV2 syscalls | not started | documented | |
+| LV2 syscalls | subset implemented, unit-tested | documented + RPCS3 syscall table | syscalls 1, 3, 22, 26, 41, 141, 142, 144, 145, 147, 149, 348, 349, 402, 403 (pid, exit, sleep/time, 64 KiB-aligned 64 MiB heap, TTY); errors as 32-bit `CELL_E*` codes; other syscalls fail loudly; no threads, filesystem, sync, SPU or PRX syscalls |
 | cellOS PRX HLE libraries | not started | documented | |
-| RSX GPU backend | not started | documented | |
-| RSX shader translation | not started | documented | |
-| RSX shader precompilation (`tombox_ps3::shaders`) | fails loudly | — | no shader parser, translator or cache writer; validates the disc, then reports the missing feature |
-| Windows launcher (`tombox-launcher`) | implemented, unit-tested; headless flows run on the GTA IV ISO; GUI window viewed (layout checked), controls not clicked | observed | saved game folder, `.iso` list, compile-now and compile-on-launch steps; launch runs the boot preflight |
-| MSI installer (WiX v6, per-user x64) | built; silent install to a chosen directory and uninstall tested | observed | `WixUI_InstallDir` page lets the user choose the install folder; Start menu shortcut; unsigned |
+| RSX GPU backend (command stream, drawing) | not started | documented | |
+| RSX shader translation (`rsx.rs`) | implemented subset, unit-tested | documented (RPCS3 headers) | CgBinaryProgram 7003 vertex / 7004 fragment to GLSL 330 text; vertex and fragment arithmetic/dot/compare/min/max/logic/SIN/COS/EXP/LOG subset with swizzles, negate, abs, masks, saturate, constants; TEX/TXP/TXD/TXB/TXL, KIL, packs/unpacks, derivatives, flow control, fp16, condition codes, indexed constants fail loudly; output is GLSL text, not compiled or drawn |
+| RSX shader precompilation (`shaders.rs`) | implemented, unit-tested | — | scans EBOOT.BIN (≤64 MiB) and loose `.vpo .fpo .cgb .sprx .self .elf .bin` (≤16 MiB each) for profile magic; translates all before writing; writes `vp-<sha256>.glsl` / `fp-<sha256>.glsl` + `manifest.txt`; no shaders or any untranslatable shader → loud error, nothing written; `.rpf` packages not scanned (RPF parsing not implemented) |
+| Windows launcher (`tombox-launcher`) | implemented, unit-tested; headless flows run on the GTA IV ISO; GUI window viewed (layout checked), controls not clicked | observed | saved game folder, `.iso` list, compile-now and compile-on-launch steps; shader step writes GLSL cache; launch runs boot preflight, then runs EBOOT.BIN and reports TTY output, exit code or step limit; 10 unit tests |
+| MSI installer (WiX v6, per-user x64) | built and signed; silent install to a chosen directory and uninstall tested | observed | `WixUI_InstallDir` page lets the user choose the install folder; Start menu shortcut; exe and MSI signed with self-signed `CN=PlayBox` cert (SHA-256 + RFC 3161 timestamp), `signtool verify /pa` passes on this PC where the cert is trusted; other PCs show an unknown publisher until they trust `installer/playbox-codesign.cer` |
 | Audio | not started | | |
 | Input | not started | | |
 | Save data / storage | not started | | |
@@ -39,8 +40,13 @@ compiles, unit-tested, integration-tested, verified against the target.
 | 38 `.rpf` packages (3 top-level, 35 under `ps3/audio/sfx/`) | **no RPF header** — high-entropy filler (~7.997 bits/byte) |
 | Boot preflight | **cannot boot** — 2 blockers (EBOOT.BIN, RAGE packages); execution backend not reached |
 | Launcher `--scan` on the ISO folder | lists the GTA IV ISO, exit 0 |
-| Launcher `--compile-shaders` | fails loudly: RSX shader translation is not implemented, exit 1 |
+| Launcher `--compile-shaders` | fails loudly: no RSX shader programs found (scanned `EBOOT.BIN`, 0 shaders; RPF packages not scanned), exit 1 |
 | Launcher `--launch` | runs preflight, reports 2 blockers, exit 1 (game not started) |
-| Launcher `--launch --compile-shaders-on-launch` | stops after the shader error, preflight not reached, exit 1 |
+| Launcher `--launch --compile-shaders-on-launch` | stops after the shader error (`ShaderCompileFailed`), preflight not reached, exit 1 |
 
-No PS3 game code has been executed (the disc's `EBOOT.BIN` is filler). The PPE interpreter has executed only the small test ELF. No frame has been rendered.
+No PS3 game code has been executed: the disc's `EBOOT.BIN` is filler. Game
+code execution is covered by synthetic ISO/ELF/SELF tests only (hello program
+with TTY output and exit code, plaintext SELF wrapper, memory alloc/free,
+unknown syscall, step limit). The GTA IV disc has no real shader blob, so
+shader translation is covered by synthetic CgBinaryProgram blobs only. No
+frame has been rendered.

@@ -1,16 +1,17 @@
 //! Core logic for the PlayBox Launcher.
 //!
 //! The launcher keeps a game folder setting, scans it for `.iso` files, runs
-//! shader precompilation on request, and launches through the real PS3 boot
-//! preflight. It never reports success when a backend step is missing: shader
-//! precompilation fails loudly until the RSX shader translator exists, and
-//! launch reports the real preflight blockers.
+//! RSX shader precompilation on request (or right before launch), and launches
+//! through the real PS3 boot preflight and the PS3 execution layer. It never
+//! reports success when a step failed: shader precompilation and execution
+//! errors name the missing or unsupported feature.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use tombox_ps3::boot::{preflight, StepStatus};
-use tombox_ps3::shaders;
+use tombox_ps3::exec::DEFAULT_MAX_STEPS;
+use tombox_ps3::{run_disc, shaders, RunStop};
 
 pub const APP_NAME: &str = "PlayBox Launcher";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -134,8 +135,17 @@ pub fn apply_folder_to_config(config: &mut Config, dir: &Path, isos: &[PathBuf])
 pub fn compile_shaders(iso: &Path, cache_dir: &Path, log: &mut Vec<String>) -> bool {
     log.push(format!("Compiling shaders for {} ...", iso.display()));
     match shaders::precompile(iso, cache_dir) {
-        Ok(()) => {
-            log.push("Shader compilation finished.".to_string());
+        Ok(report) => {
+            for note in &report.notes {
+                log.push(format!("  {note}"));
+            }
+            log.push(format!(
+                "Shader compilation finished: {} program(s) translated to GLSL, {} cache file(s) in {} (manifest: {}).",
+                report.programs_compiled,
+                report.cache_files.len(),
+                cache_dir.display(),
+                report.manifest.display()
+            ));
             true
         }
         Err(err) => {
@@ -146,7 +156,7 @@ pub fn compile_shaders(iso: &Path, cache_dir: &Path, log: &mut Vec<String>) -> b
 }
 
 /// Result of a launch request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchOutcome {
     /// The ISO path does not exist.
     InvalidIso,
@@ -154,14 +164,21 @@ pub enum LaunchOutcome {
     ShaderCompileFailed,
     /// The boot preflight reported `n` blockers; the game did not start.
     PreflightBlocked(usize),
-    /// Preflight passed, but there is no game execution backend yet.
-    ExecutionUnavailable,
+    /// Preflight passed, but loading or executing the program failed; the
+    /// message names the error.
+    ExecutionFailed(String),
+    /// The game ran and exited through an LV2 exit syscall with this code.
+    GameExited { code: i32, steps: u64 },
+    /// The game ran until the instruction limit without calling exit.
+    RunLimitReached { steps: u64 },
 }
 
-/// Launch a game: optionally compile shaders right before launch, then run
-/// the PS3 boot preflight and report its real result. The game only starts
-/// when the port has an execution backend; this build reports blockers
-/// instead of pretending to start.
+/// Launch a game: optionally compile shaders right before launch, run the PS3
+/// boot preflight, then execute `EBOOT.BIN` on the PS3 execution layer.
+///
+/// The program runs until it exits through an LV2 syscall or reaches
+/// [`DEFAULT_MAX_STEPS`] instructions. Load and execution errors are reported
+/// as [`LaunchOutcome::ExecutionFailed`] with the real error text.
 pub fn launch_game(
     iso: &Path,
     compile_on_launch: bool,
@@ -189,21 +206,51 @@ pub fn launch_game(
         };
         log.push(format!("  [{tag}] {}: {}", step.name, step.detail));
     }
-    if report.ok() {
-        log.push(
-            "Boot preflight passed, but this build has no game execution backend, so the game did not start."
-                .to_string(),
-        );
-        return LaunchOutcome::ExecutionUnavailable;
+    if !report.ok() {
+        log.push(format!(
+            "Game cannot start: {} blocker(s).",
+            report.failures.len()
+        ));
+        for failure in &report.failures {
+            log.push(format!("  - {failure}"));
+        }
+        return LaunchOutcome::PreflightBlocked(report.failures.len());
     }
-    log.push(format!(
-        "Game cannot start: {} blocker(s).",
-        report.failures.len()
-    ));
-    for failure in &report.failures {
-        log.push(format!("  - {failure}"));
+    log.push("Boot preflight passed; starting game execution.".to_string());
+    match run_disc(iso, DEFAULT_MAX_STEPS) {
+        Ok(run) => {
+            log.push(format!("Executable: {}", run.executable));
+            let tty = run.tty_output.trim_end_matches(['\r', '\n']);
+            if !tty.is_empty() {
+                for line in tty.split('\n') {
+                    log.push(format!("[tty] {}", line.trim_end_matches('\r')));
+                }
+            }
+            match run.stop {
+                RunStop::Exited(code) => {
+                    log.push(format!(
+                        "Game exited with code {code} after {} instruction(s).",
+                        run.steps
+                    ));
+                    LaunchOutcome::GameExited {
+                        code,
+                        steps: run.steps,
+                    }
+                }
+                RunStop::StepLimit => {
+                    log.push(format!(
+                        "Execution stopped at the {DEFAULT_MAX_STEPS} instruction limit (PC {:#x}) without an exit syscall.",
+                        run.pc
+                    ));
+                    LaunchOutcome::RunLimitReached { steps: run.steps }
+                }
+            }
+        }
+        Err(err) => {
+            log.push(format!("Game execution failed: {err}"));
+            LaunchOutcome::ExecutionFailed(err.to_string())
+        }
     }
-    LaunchOutcome::PreflightBlocked(report.failures.len())
 }
 
 #[cfg(test)]
@@ -345,6 +392,315 @@ mod tests {
         );
         assert!(
             !log.iter().any(|l| l.starts_with("Compiling shaders")),
+            "{log:?}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ----- synthetic bootable disc -----------------------------------------
+
+    fn hello_elf(message: &[u8], exit_code: i32) -> Vec<u8> {
+        let lis = |rd: u32, imm: u16| (15 << 26) | (rd << 21) | imm as u32;
+        let ori = |ra: u32, rs: u32, imm: u16| (24 << 26) | (rs << 21) | (ra << 16) | imm as u32;
+        let li = |rd: u32, imm: i16| (14 << 26) | (rd << 21) | (imm as u16 as u32);
+        let code = [
+            li(3, 0),
+            lis(4, 0x0001),
+            ori(4, 4, 0x1000),
+            li(5, message.len() as i16),
+            lis(6, 0x0001),
+            ori(6, 6, 0x2000),
+            li(11, 403),
+            0x4400_0002,
+            li(3, exit_code as i16),
+            li(11, 3),
+            0x4400_0002,
+            0x4800_0000,
+        ];
+        let mut seg = vec![0u8; 0x1000 + message.len()];
+        for (i, w) in code.iter().enumerate() {
+            seg[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        seg[0x1000..].copy_from_slice(message);
+        let filesz = seg.len() as u64;
+        let mut out = vec![0u8; 0x1000];
+        out[0..4].copy_from_slice(b"\x7fELF");
+        out[4] = 2;
+        out[5] = 2;
+        out[6] = 1;
+        out[16..18].copy_from_slice(&2u16.to_be_bytes());
+        out[18..20].copy_from_slice(&21u16.to_be_bytes());
+        out[20..24].copy_from_slice(&1u32.to_be_bytes());
+        out[24..32].copy_from_slice(&0x10000u64.to_be_bytes());
+        out[32..40].copy_from_slice(&64u64.to_be_bytes());
+        out[52..54].copy_from_slice(&64u16.to_be_bytes());
+        out[54..56].copy_from_slice(&56u16.to_be_bytes());
+        out[56..58].copy_from_slice(&1u16.to_be_bytes());
+        out[58..60].copy_from_slice(&64u16.to_be_bytes());
+        out[64..68].copy_from_slice(&1u32.to_be_bytes());
+        out[68..72].copy_from_slice(&7u32.to_be_bytes());
+        out[72..80].copy_from_slice(&0x1000u64.to_be_bytes());
+        out[80..88].copy_from_slice(&0x10000u64.to_be_bytes());
+        out[88..96].copy_from_slice(&0x10000u64.to_be_bytes());
+        out[96..104].copy_from_slice(&filesz.to_be_bytes());
+        out[104..112].copy_from_slice(&0x2100u64.to_be_bytes());
+        out[112..120].copy_from_slice(&0x1000u64.to_be_bytes());
+        out.extend_from_slice(&seg);
+        out
+    }
+
+    fn param_sfo() -> Vec<u8> {
+        let entries: [(&str, u16, Vec<u8>); 4] = [
+            ("TITLE", 0x0204, b"Test Program\0".to_vec()),
+            ("TITLE_ID", 0x0204, b"TEST00001\0".to_vec()),
+            ("VERSION", 0x0204, b"01.00\0".to_vec()),
+            ("BOOTABLE", 0x0404, 1u32.to_le_bytes().to_vec()),
+        ];
+        let mut keys = Vec::new();
+        let mut data = Vec::new();
+        let mut table = Vec::new();
+        for (k, fmt, v) in &entries {
+            let ko = keys.len() as u16;
+            keys.extend_from_slice(k.as_bytes());
+            keys.push(0);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            table.push((ko, *fmt, v.len() as u32, data.len() as u32));
+            data.extend_from_slice(v);
+        }
+        let count = entries.len() as u32;
+        let key_start = 20 + 16 * count;
+        let data_start = key_start + keys.len() as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\0PSF");
+        out.extend_from_slice(&0x0000_0101u32.to_le_bytes());
+        out.extend_from_slice(&key_start.to_le_bytes());
+        out.extend_from_slice(&data_start.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        for (ko, fmt, len, doff) in table {
+            let mut max_len = len;
+            while max_len % 4 != 0 {
+                max_len += 1;
+            }
+            out.extend_from_slice(&ko.to_le_bytes());
+            out.extend_from_slice(&fmt.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&max_len.to_le_bytes());
+            out.extend_from_slice(&doff.to_le_bytes());
+        }
+        out.extend_from_slice(&keys);
+        out.extend_from_slice(&data);
+        out
+    }
+
+    fn iso_record(name: &[u8], lba: u32, len: u32, flags: u8) -> Vec<u8> {
+        let mut rec_len = 33 + name.len();
+        if name.len() % 2 == 0 {
+            rec_len += 1;
+        }
+        let mut r = vec![0u8; rec_len];
+        r[0] = rec_len as u8;
+        r[2..6].copy_from_slice(&lba.to_le_bytes());
+        r[6..10].copy_from_slice(&lba.to_be_bytes());
+        r[10..14].copy_from_slice(&len.to_le_bytes());
+        r[14..18].copy_from_slice(&len.to_be_bytes());
+        r[25] = flags;
+        r[32] = name.len() as u8;
+        r[33..33 + name.len()].copy_from_slice(name);
+        r
+    }
+
+    /// Minimal ISO9660 image: root files PS3_DISC.SFB and PS3_GAME/{PARAM.SFO,USRDIR/<files>}.
+    fn bootable_iso(usrdir_files: &[(&str, &[u8])]) -> Vec<u8> {
+        const SEC: usize = 2048;
+        let mut sfb = b".SFB".to_vec();
+        sfb.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        let root_files = vec![("PS3_DISC.SFB".to_string(), sfb)];
+        let game_files = vec![("PARAM.SFO".to_string(), param_sfo())];
+        let usr_files: Vec<(String, Vec<u8>)> = usrdir_files
+            .iter()
+            .map(|(n, d)| (n.to_ascii_uppercase(), d.to_vec()))
+            .collect();
+        // Sector layout: 16 PVD, 20 root, 21 PS3_GAME, 22 USRDIR, then file data.
+        let root_lba = 20u32;
+        let game_lba = 21u32;
+        let usr_lba = 22u32;
+        let mut next = 23u32;
+        let mut assign = |files: &Vec<(String, Vec<u8>)>| -> Vec<u32> {
+            let mut lbas = Vec::new();
+            for (_, d) in files.iter() {
+                lbas.push(next);
+                next += d.len().div_ceil(SEC).max(1) as u32;
+            }
+            lbas
+        };
+        let root_lbas = assign(&root_files);
+        let game_lbas = assign(&game_files);
+        let usr_lbas = assign(&usr_files);
+        let mut img = vec![0u8; next as usize * SEC];
+        {
+            let pvd = &mut img[16 * SEC..17 * SEC];
+            pvd[0] = 1;
+            pvd[1..6].copy_from_slice(b"CD001");
+            pvd[6] = 1;
+            pvd[40..48].copy_from_slice(b"TESTDISC");
+            for b in &mut pvd[48..72] {
+                *b = b' ';
+            }
+            let rr = iso_record(&[0], root_lba, SEC as u32, 2);
+            pvd[156..156 + rr.len()].copy_from_slice(&rr);
+        }
+        let mut write_dir = |lba: u32, parent: u32, entries: Vec<Vec<u8>>| {
+            let mut recs = Vec::new();
+            recs.extend_from_slice(&iso_record(&[0], lba, SEC as u32, 2));
+            recs.extend_from_slice(&iso_record(&[1], parent, SEC as u32, 2));
+            for e in entries {
+                recs.extend_from_slice(&e);
+            }
+            assert!(recs.len() <= SEC);
+            let start = lba as usize * SEC;
+            img[start..start + recs.len()].copy_from_slice(&recs);
+        };
+        {
+            let mut entries = vec![iso_record(b"PS3_GAME", game_lba, SEC as u32, 2)];
+            for (i, (name, data)) in root_files.iter().enumerate() {
+                entries.push(iso_record(name.as_bytes(), root_lbas[i], data.len() as u32, 0));
+            }
+            write_dir(root_lba, root_lba, entries);
+        }
+        {
+            let mut entries = vec![iso_record(b"USRDIR", usr_lba, SEC as u32, 2)];
+            for (i, (name, data)) in game_files.iter().enumerate() {
+                entries.push(iso_record(name.as_bytes(), game_lbas[i], data.len() as u32, 0));
+            }
+            write_dir(game_lba, root_lba, entries);
+        }
+        {
+            let mut entries = Vec::new();
+            for (i, (name, data)) in usr_files.iter().enumerate() {
+                entries.push(iso_record(name.as_bytes(), usr_lbas[i], data.len() as u32, 0));
+            }
+            write_dir(usr_lba, game_lba, entries);
+        }
+        for (files, lbas) in [
+            (&root_files, &root_lbas),
+            (&game_files, &game_lbas),
+            (&usr_files, &usr_lbas),
+        ] {
+            for ((_, data), lba) in files.iter().zip(lbas.iter()) {
+                let start = *lba as usize * SEC;
+                img[start..start + data.len()].copy_from_slice(data);
+            }
+        }
+        img
+    }
+
+    fn fp_nop_blob() -> Vec<u8> {
+        let mut ucode = [0u8; 16];
+        // Decoded word 1 (end flag only), stored with the 16-bit half swap.
+        ucode[0..4].copy_from_slice(&1u32.rotate_left(16).to_be_bytes());
+        let total = 64 + ucode.len();
+        let mut out = vec![0u8; total];
+        let put = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_be_bytes());
+        put(&mut out, 0, 7004);
+        put(&mut out, 4, 1);
+        put(&mut out, 8, total as u32);
+        put(&mut out, 12, 0);
+        put(&mut out, 16, 32);
+        put(&mut out, 20, 32);
+        put(&mut out, 24, ucode.len() as u32);
+        put(&mut out, 28, 64);
+        put(&mut out, 32, 1); // instructionCount
+        put(&mut out, 36, 0xffff);
+        out[50] = 8; // registerCount
+        out[51] = 0; // outputFromH0
+        out[64..].copy_from_slice(&ucode);
+        out
+    }
+
+    #[test]
+    fn launch_runs_bootable_iso_until_the_program_exits() {
+        let dir = temp_dir("game");
+        let iso = dir.join("game.iso");
+        let elf = hello_elf(b"hello from the game\n", 5);
+        fs::write(&iso, bootable_iso(&[("EBOOT.BIN", &elf)])).unwrap();
+        let mut log = Vec::new();
+        let outcome = launch_game(&iso, false, &dir.join("cache"), &mut log);
+        match outcome {
+            LaunchOutcome::GameExited { code, steps } => {
+                assert_eq!(code, 5);
+                assert!(steps >= 11, "{steps}");
+            }
+            other => panic!("unexpected outcome {other:?} log: {log:?}"),
+        }
+        assert!(
+            log.iter().any(|l| l.contains("[ok  ] execution backend")),
+            "{log:?}"
+        );
+        assert!(log.iter().any(|l| l == "[tty] hello from the game"), "{log:?}");
+        assert!(
+            log.iter().any(|l| l.contains("Game exited with code 5")),
+            "{log:?}"
+        );
+        assert!(!dir.join("cache").exists(), "no shader step was requested");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn compile_on_launch_succeeds_and_then_runs_the_game() {
+        let dir = temp_dir("game-shaders");
+        let iso = dir.join("game.iso");
+        let elf = hello_elf(b"shaders ok\n", 0);
+        let shader = fp_nop_blob();
+        fs::write(
+            &iso,
+            bootable_iso(&[("EBOOT.BIN", &elf), ("TEST.FPO", &shader)]),
+        )
+        .unwrap();
+        let cache = dir.join("cache");
+        let mut log = Vec::new();
+        let outcome = launch_game(&iso, true, &cache, &mut log);
+        match outcome {
+            LaunchOutcome::GameExited { code, .. } => assert_eq!(code, 0, "{log:?}"),
+            other => panic!("unexpected outcome {other:?} log: {log:?}"),
+        }
+        assert!(
+            log.iter()
+                .any(|l| l.contains("Shader compilation finished: 1 program(s)")),
+            "{log:?}"
+        );
+        assert!(log.iter().any(|l| l == "[tty] shaders ok"), "{log:?}");
+        let entries: Vec<String> = fs::read_dir(&cache)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(entries.iter().any(|n| n == "manifest.txt"), "{entries:?}");
+        assert!(
+            entries
+                .iter()
+                .any(|n| n.starts_with("fp-") && n.ends_with(".glsl")),
+            "{entries:?}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn launch_reports_execution_failure_for_a_bad_eboot() {
+        let dir = temp_dir("game-bad");
+        let iso = dir.join("game.iso");
+        let mut elf = hello_elf(b"", 0);
+        // Replace the first entry instruction with an invalid word (0).
+        elf[0x1000..0x1004].copy_from_slice(&0u32.to_be_bytes());
+        fs::write(&iso, bootable_iso(&[("EBOOT.BIN", &elf)])).unwrap();
+        let mut log = Vec::new();
+        let outcome = launch_game(&iso, false, &dir.join("cache"), &mut log);
+        assert!(
+            matches!(outcome, LaunchOutcome::ExecutionFailed(_)),
+            "unexpected outcome {outcome:?} log: {log:?}"
+        );
+        assert!(
+            log.iter().any(|l| l.contains("unsupported instruction")),
             "{log:?}"
         );
         fs::remove_dir_all(&dir).unwrap();

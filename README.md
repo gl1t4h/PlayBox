@@ -19,9 +19,12 @@ The PS3 port is at the start of the work. What exists now:
 | PS3 SELF wrapper parser (plaintext headers only, no decryption) | implemented, unit-tested (synthetic fixture) |
 | Boot preflight (`ps3-boot`) | implemented; fails loudly on the test disc |
 | Cell PPE interpreter (big-endian PPC64, integer/FP subset) | implemented, unit-tested, runs the small test ELF |
-| Windows launcher (`playbox-launcher`, MSI installer) | implemented, unit-tested; headless flows run on the GTA IV ISO; GUI built |
+| Game execution (`tombox_ps3::exec`) | implemented, unit-tested on synthetic ISO, ELF and SELF images: loads `PS3_GAME/USRDIR/EBOOT.BIN` (plain ELF64 or plaintext SELF, `ET_EXEC`) and runs it on the PPE interpreter |
+| LV2 syscalls (`lv2.rs`) | subset implemented (pid, process/thread exit, sleep, time, memory allocate/free, TTY read/write); every other syscall fails loudly with its number |
+| RSX shader translation (`rsx.rs`) and shader precompilation (`shaders.rs`) | implemented subset: CgBinaryProgram vertex (7003) and fragment (7004) microcode to GLSL 330 text files and manifest; unsupported opcodes fail loudly; `.rpf` packages are not scanned |
+| Windows launcher (`playbox-launcher`, MSI installer) | implemented, unit-tested; headless flows run on the GTA IV ISO; GUI built; exe and MSI signed with a self-signed certificate |
 | Cell SPU emulation | not started |
-| RSX GPU backend | not started |
+| RSX GPU backend (command stream and drawing) | not started |
 | PRX/NID system-library layer | not started |
 | Audio, input, storage | not started |
 
@@ -39,9 +42,12 @@ The disc metadata is valid: `PARAM.SFO` reports `Grand Theft Auto IV`
 
 Even with a real, readable disc, TomBox's Xbox execution model does not apply
 to PS3. The Cell PPE is 64-bit big-endian PowerPC (`EM_PPC64`), the SPUs are a
-separate ISA, and the GPU is the RSX. The port now has a Cell PPE interpreter
-for plain ELF64 PPC64 code, but it still needs SPU emulation, an LV2/PRX
-system layer and an RSX GPU backend; see `docs/ARCHITECTURE.md`.
+separate ISA, and the GPU is the RSX. The port now has a Cell PPE interpreter,
+an LV2 syscall subset, game execution for plain ELF64 `ET_EXEC` executables
+(plain or plaintext SELF) and a subset RSX shader translator that writes GLSL
+330 text. It still needs SPU emulation, a PRX/NID system layer, an RSX GPU
+backend that consumes the translated shaders, and a real game executable to
+test against; see `docs/ARCHITECTURE.md`.
 
 ## First instructions
 
@@ -55,9 +61,10 @@ ps3-run crates/tombox-ps3/tests/fixtures/ppc64-sum.elf --max-steps 200
 ```
 
 It stops after 200 instructions at PC `0x10034` with `r3 = 0x37` (55) and
-`r7 = 7`; memory at `0x10100` holds 55 and at `0x10108` holds 7. Unsupported
-instructions, system calls (`sc`), traps, unmapped memory and privileged
-instructions fail loudly with the PC and instruction word.
+`r7 = 7`; memory at `0x10100` holds 55 and at `0x10108` holds 7. `sc` calls
+the LV2 syscall subset (`lv2.rs`); unsupported instructions, LV2 syscalls
+outside the subset, traps, unmapped memory and privileged instructions fail
+loudly with the PC and instruction word.
 
 ## Launcher (Windows)
 
@@ -72,20 +79,43 @@ choose the install folder.
    files.
 2. Choose the ISO in **Game ISO**.
 3. Choose when shaders compile:
-   - **Compile Shaders Now** runs the shader compilation step before launch.
+   - **Compile Shaders Now** translates the disc's RSX shaders to GLSL text in
+     `%LOCALAPPDATA%\PlayBox\shader-cache` before launch.
    - **Compile shaders on launch** makes **Launch Game** run the shader step
      right before the launch attempt.
-4. Press **Launch Game**. The launcher runs the PS3 boot preflight and shows
-   every step in the log.
+4. Press **Launch Game**. If "Compile shaders on launch" is ticked, the
+   launcher compiles the shaders first and stops on a shader error. It then
+   runs the PS3 boot preflight and, when the preflight passes, loads
+   `PS3_GAME/USRDIR/EBOOT.BIN` and runs it on the Cell PPE interpreter with the
+   LV2 syscall subset. The log shows the preflight steps, TTY output, the
+   instruction count and the result. In `--launch` mode the exit code is the
+   game's exit code (low 8 bits) after a normal game exit, and 1 for every
+   other outcome.
 
-**Current limits (fail loud).** Game execution is not implemented yet, so
-**Launch Game** runs the real boot preflight and reports the blockers instead
-of starting a game. Shader precompilation is not implemented yet (there is no
-RSX shader parser or translator), so **Compile Shaders Now** and the on-launch
-shader step stop with an explicit error; with "Compile shaders on launch"
-ticked, the launch stops after the shader error. On the GTA IV test disc the
-preflight reports 2 blockers (filler `EBOOT.BIN` and 38 filler `.rpf`
-packages).
+**What works and what fails loudly.** See `docs/COMPATIBILITY.md` for the full
+list. The short version:
+
+- **Game execution** runs plain ELF64 big-endian `ET_EXEC` executables and
+  plaintext SELF wrappers around them. Encrypted or compressed SELF payloads,
+  PRX/`ET_DYN` modules, SPU code, PRX/NID imports (there is no PRX layer yet)
+  and LV2 syscalls outside the subset stop the run with an explicit error. A
+  run also stops at the 50,000,000-instruction limit (`RunLimitReached`). One
+  emulated thread runs; there is no RSX drawing, input, audio or storage yet.
+- **Shader precompilation** scans `EBOOT.BIN` (up to 64 MiB) and loose
+  `.vpo`, `.fpo`, `.cgb`, `.sprx`, `.self`, `.elf` and `.bin` files (up to
+  16 MiB each) for CgBinaryProgram blobs (vertex profile 7003, fragment
+  profile 7004). It translates all of them to GLSL 330, writes one
+  `<vp|fp>-<sha256>.glsl` file per distinct program plus `manifest.txt`, and
+  writes nothing if any shader uses an unsupported feature (the error names
+  the source, program kind and instruction count). `.rpf` packages are not
+  scanned because RPF parsing is not implemented. A disc with no
+  CgBinaryProgram shader fails with an explicit error.
+- **GTA IV test disc**: `EBOOT.BIN` and all 38 `.rpf` packages are filler, so
+  `--compile-shaders` fails with "no RSX shader programs found" (RPF not
+  scanned), `--launch` reports `PreflightBlocked(2)`, and
+  `--launch --compile-shaders-on-launch` stops with `ShaderCompileFailed`.
+  No PS3 game has run yet; execution is tested with synthetic ELF, SELF and
+  ISO images built inside the test suite.
 
 Settings are saved to `%APPDATA%\PlayBox\launcher.conf`. Headless modes:
 
@@ -103,14 +133,36 @@ cargo test --release -p tombox-ps3
 cargo test --release -p tombox-launcher
 ```
 
-To build the Windows MSI installer (needs WiX Toolset v6 and its UI extension,
-`wix extension add -g WixToolset.UI.wixext/6.0.2`):
+To build the Windows MSI installer (needs WiX Toolset v6, its UI extension
+`wix extension add -g WixToolset.UI.wixext/6.0.2`, and `signtool.exe` from the
+Windows SDK):
 
 ```
+./tools/create-self-signed-cert.sh      # once per PC: create and trust the cert
 ./tools/build-launcher-msi.sh
 ```
 
-The MSI is written to `target/msi/PlayBoxLauncher-0.1.0-x64.msi`.
+`tools/build-launcher-msi.sh` builds the release exe, signs the exe, builds
+the MSI with WiX and signs the MSI (SHA-256, RFC 3161 timestamp). The MSI is
+written to `target/msi/PlayBoxLauncher-0.1.0-x64.msi`. Set
+`PLAYBOX_SKIP_SIGN=1` to build unsigned artifacts.
+
+**Signing.** The exe and MSI are signed with a self-signed code-signing
+certificate (`CN=PlayBox`, RSA-3072, SHA-256, 3 years). The public certificate
+is `installer/playbox-codesign.cer`; the private key stays in the current
+user's key store and is never written to the repository.
+`tools/create-self-signed-cert.sh` (Git Bash, openssl and the .NET Framework
+`csc.exe`, which compiles `tools/CertStoreTool.cs` into a temporary folder)
+adds the certificate and private key to `CurrentUser\My` and the public
+certificate to `CurrentUser\Root` and `CurrentUser\TrustedPublisher`; Windows
+shows a security confirmation dialog for the Root store add. The script also
+takes `status`, `trust` and `remove`. `tools/sign-artifact.sh <file>` signs and
+verifies artifacts (`PLAYBOX_SIGN_CERT_SUBJECT`, `PLAYBOX_SIGN_CERT_SHA1`,
+`PLAYBOX_SIGNTOOL`, `PLAYBOX_TIMESTAMP_URL` override the defaults). On a PC
+that does not trust the certificate, Windows shows an unknown publisher;
+trust `installer/playbox-codesign.cer` in the current user's Root and
+TrustedPublisher stores (or import it with `certmgr.msc`) to show PlayBox as
+the publisher.
 
 ## Usage
 
@@ -134,7 +186,7 @@ ps3-boot "GTAIV/Grand Theft Auto IV (USA) (En,Fr,De,Es,It).iso"
 ## Repository layout
 
 ```
-crates/tombox-ps3       PS3 port foundation (disc, SFO, ELF, SELF, PPE interpreter, boot preflight, shader hook)
+crates/tombox-ps3       PS3 port foundation (disc, SFO, ELF, SELF, PPE interpreter, LV2 subset, game execution, RSX shader translator, boot preflight, shader precompile)
 crates/tombox-launcher  Windows launcher (game folder, ISO list, shader step, launch, CLI modes)
 crates/tombox-pe        Xbox-era PE32+ parser (legacy, not used by the PS3 port)
 crates/tombox-cli       Xbox-era pe-inspect (legacy)
@@ -148,7 +200,7 @@ analysis/               Xbox-era fixtures and inspection output (legacy)
 docs/                   PS3 port documents
 docs/xbox/              archived Xbox progress record and documents
 installer/              WiX v6 MSI definition for the launcher
-tools/                  Xbox-era development scripts (legacy) and build-launcher-msi.sh
+tools/                  MSI build and signing scripts (build-launcher-msi.sh, sign-artifact.sh, create-self-signed-cert.sh, CertStoreTool.cs) and Xbox-era scripts (legacy)
 ue/                     Xbox-era Unreal level import plugin (legacy)
 ```
 

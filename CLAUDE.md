@@ -40,35 +40,50 @@ PS3 port.
 ## Current state (2026-12-18)
 
 - `crates/tombox-ps3`: disc reader (UDF 2.50 + ISO9660), PARAM.SFO, ELF64 PPC64,
-  SELF plaintext wrapper, Cell PPE interpreter (`ppc.rs`), fail-loud boot
-  preflight, RSX shader precompilation hook (`shaders.rs`, fails loudly).
-  53 unit tests and 4 integration tests pass.
+  SELF plaintext wrapper, Cell PPE interpreter (`ppc.rs`), LV2 syscall subset
+  (`lv2.rs`), game execution (`exec.rs`: `EBOOT.BIN` -> `run_disc`/`run_bytes`),
+  RSX CgBinaryProgram parsing and GLSL 330 translation (`rsx.rs`), shader
+  precompilation (`shaders.rs`: scans EBOOT.BIN and loose files, writes
+  `<vp|fp>-<sha256>.glsl` + `manifest.txt`), fail-loud boot preflight.
+  83 unit tests and 4 integration tests pass.
 - `ps3-inspect`, `ps3-boot` and `ps3-run` binaries.
 - `crates/tombox-launcher`: Windows launcher (`playbox-launcher.exe`, eframe
   GUI + headless flags) with a saved game folder, `.iso` list, "Compile
   Shaders Now", "Compile shaders on launch" and "Launch Game". Launch calls
-  `tombox_ps3::boot::preflight`; shader compilation calls
-  `tombox_ps3::shaders::precompile`. Both fail loudly while the execution
-  backend and RSX shader translator are missing. 7 unit tests. Packaged as a
+  `tombox_ps3::boot::preflight`, then `tombox_ps3::run_disc` with the LV2
+  subset and reports TTY output, exit code or step limit; shader compilation
+  calls `tombox_ps3::shaders::precompile` into
+  `%LOCALAPPDATA%\PlayBox\shader-cache`. 10 unit tests. Packaged as a
   per-user MSI with a user-selectable install folder
-  (`installer/PlayBoxLauncher.wxs`, `tools/build-launcher-msi.sh`).
+  (`installer/PlayBoxLauncher.wxs`, `tools/build-launcher-msi.sh`); the exe
+  and MSI are signed with a self-signed `CN=PlayBox` certificate
+  (`tools/create-self-signed-cert.sh`, `tools/sign-artifact.sh`,
+  `installer/playbox-codesign.cer`).
 - Cell PPE interpreter: integer, branch, integer load/store and basic
   floating-point subset for plain ELF64 PPC64 `ET_EXEC`. Runs the 17-instruction
   test ELF `crates/tombox-ps3/tests/fixtures/ppc64-sum.elf` (sum 1..10 = 55,
-  function call, store, loop). Unsupported instructions, SPRs, invalid forms,
-  non-default FPSCR rounding for arithmetic and `sc` fail loudly; FPSCR
-  exception flags and alignment exceptions are not modelled.
+  function call, store, loop). `sc` dispatches to `lv2.rs` (syscalls 1, 3, 22,
+  26, 41, 141, 142, 144, 145, 147, 149, 348, 349, 402, 403); `run()` stops
+  when the guest exits. Other syscalls, unsupported instructions, SPRs,
+  invalid forms and non-default FPSCR rounding for arithmetic fail loudly;
+  FPSCR exception flags and alignment exceptions are not modelled.
 - Test disc: metadata valid (GTA IV, BLUS30127, BOOTABLE 1); EBOOT.BIN and all
   38 .rpf packages are high-entropy filler, not valid SELF/RPF data.
-- Not started: Cell SPU emulation, LV2 syscalls, PRX/NID HLE, ET_DYN/PRX
-  loading, RSX GPU, shader translation, audio, input, storage.
+- Not started: Cell SPU emulation, PRX/NID HLE, ET_DYN/PRX loading, RPF
+  parsing, RSX GPU command stream and drawing, audio, input, storage, threads
+  and filesystem syscalls.
 
 ## Next steps
 
-1. Validate the parsers on a disc with real SELF/RPF payloads (or a decrypted
-   homebrew ELF fixture).
+1. Validate the parsers, execution and shader translation on a disc with real
+   SELF/RPF/shader payloads (the test disc's EBOOT.BIN and .rpf files are
+   filler, so game execution and shader precompile are tested with synthetic
+   fixtures only).
 2. Parse PRX module info and NID import/export tables; add ET_DYN/PRX loading.
-3. Add RPF2/RPF3 header parsing for GTA IV packages.
+3. Add RPF2/RPF3 header parsing so shaders inside packages can be scanned.
 4. Expand the Cell PPE interpreter (exceptions, time base, atomics, remaining
-   instructions) and start the SPU interpreter.
-5. Keep docs synchronized with the implementation.
+   instructions), LV2 syscalls (threads, filesystem) and start the SPU
+   interpreter.
+5. Feed the translated GLSL 330 shaders to an RSX GPU backend (command stream
+   decoding, drawing).
+6. Keep docs synchronized with the implementation.

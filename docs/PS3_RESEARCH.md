@@ -23,6 +23,16 @@ hypothesis to verify.
 - `[PUB]` The RSX is an NVIDIA/Sony GPU of the NV47/7800 class with 256 MB
   GDDR3. It consumes a PS3-specific command stream and shader programs, not
   Direct3D 12 or DXBC. (psdevwiki RSX)
+- `[PUB]` PS3 shaders are compiled by Sony's Cg compiler into CgBinaryProgram
+  blobs. Profile 7003 (`sce_vp_rsx`) is a vertex program and 7004
+  (`sce_fp_rsx`) a fragment program. The blob starts with a 32-byte
+  big-endian header (size, revision, parameter count, instruction count,
+  register count, attribute masks, output-from-H0, depth replace, pixel kill,
+  ucode offset/size) followed by a 24-byte profile domain header; the
+  microcode is a sequence of 16-byte instructions (four 32-bit words) with an
+  inline 16-byte constant after instructions that read a constant source.
+  (RPCS3 `CgBinaryProgram.h`, `RSXVertexProgram.h`, `RSXFragmentProgram.h`;
+  psdevwiki RSX)
 
 ## 3. Executables: SELF and ELF64
 
@@ -112,7 +122,22 @@ hypothesis to verify.
   entropy 7.9966 to 7.9977 bits/byte. They are filler, so RPF parsing cannot be
   validated on this disc.
 
-## 7. References
+## 7. LV2 syscalls
+
+- `[PUB]` A PS3 system call uses the `sc` instruction. The syscall number is
+  in r11, arguments in r3-r10, and the result is returned in r3. Error results
+  are 32-bit `CELL_E*` codes (for example `0x80010002` = CELL_EINVAL); the PS3
+  kernel does not use the PowerPC Linux CR0.SO error convention. (psdevwiki
+  "LV2 Functions and Syscalls"; RPCS3 syscall table)
+- `[PUB]` Numbers used by this port: 1 `sys_process_getpid`; 3, 22, 26
+  process exit; 41 `sys_ppu_thread_exit`; 141 `sys_timer_usleep`; 142
+  `sys_timer_sleep`; 144 `sys_time_get_timezone`; 145
+  `sys_time_get_current_time`; 147 `sys_time_get_timebase_frequency`; 149
+  `sys_time_get_system_time`; 348 `sys_memory_allocate`; 349
+  `sys_memory_free`; 402 `sys_tty_read`; 403 `sys_tty_write`. PS3 timebase
+  frequency is 79.8 MHz. (psdevwiki "LV2 Functions and Syscalls"; RPCS3)
+
+## 8. References
 
 - psdevwiki: Certified File — https://www.psdevwiki.com/ps3/Certified_File
 - psdevwiki: SELF - SPRX — https://www.psdevwiki.com/ps3/SELF_-_SPRX
@@ -122,6 +147,9 @@ hypothesis to verify.
 - psdevwiki: RSX — https://www.psdevwiki.com/ps3/RSX
 - psdevwiki: PRX — https://www.psdevwiki.com/ps3/PRX
 - psdevwiki: NID — https://www.psdevwiki.com/ps3/NID
+- psdevwiki: LV2 Functions and Syscalls — https://www.psdevwiki.com/ps3/LV2_Functions_and_Syscalls
+- RPCS3 shader headers — https://github.com/RPCS3/rpcs3/tree/master/rpcs3/Emu/RSX (CgBinaryProgram.h, RSXVertexProgram.h, RSXFragmentProgram.h)
+- RPCS3 syscall table — https://github.com/RPCS3/rpcs3/blob/master/rpcs3/Emu/Cell/lv2/syscalls.cpp
 - scetool `sce.h` — https://github.com/naehrwert/scetool/blob/master/sce.h
 - PowerPC ELF64 ABI — https://refspecs.linuxfoundation.org/ELF/ppc64/PPC-elf64abi-1.9.pdf
 - GTAMods RPF archive — https://gtamods.com/wiki/RPF_archive

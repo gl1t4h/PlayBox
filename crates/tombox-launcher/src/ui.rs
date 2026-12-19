@@ -36,7 +36,7 @@ impl LauncherApp {
             status: "Ready".to_string(),
         };
         app.log_line(format!(
-            "{APP_NAME} {APP_VERSION}: game execution and RSX shader translation are not implemented yet; launch reports the real boot preflight result."
+            "{APP_NAME} {APP_VERSION}: plain ELF/plaintext SELF execution through the PPE interpreter (LV2 subset) and RSX shader translation to GLSL are enabled; launch reports the real preflight result. SPU, PRX/NID libraries and RSX GPU drawing are not implemented."
         ));
         if app.config.iso_dir.is_some() {
             app.apply_folder(false);
@@ -169,8 +169,12 @@ impl LauncherApp {
             LaunchOutcome::PreflightBlocked(n) => {
                 format!("Cannot launch: {n} blocker(s) (see log)")
             }
-            LaunchOutcome::ExecutionUnavailable => {
-                "Cannot launch: no execution backend in this build".to_string()
+            LaunchOutcome::ExecutionFailed(_) => "Execution failed (see log)".to_string(),
+            LaunchOutcome::GameExited { code, steps } => {
+                format!("Game exited with code {code} after {steps} instruction(s)")
+            }
+            LaunchOutcome::RunLimitReached { steps } => {
+                format!("Stopped at instruction limit ({steps} steps)")
             }
         };
     }

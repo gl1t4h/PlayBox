@@ -18,10 +18,12 @@
 //!   only round-to-nearest-even; `stfs`/`stfsu` use the ISA `SINGLE` storage
 //!   conversion (truncation, no FPSCR effect);
 //! * `mfspr`/`mtspr` for LR, CTR and XER; `mfcr`/`mtcrf`; `sync`/`isync`/cache
-//!   hints as no-ops.
+//!   hints as no-ops;
+//! * `sc` dispatches to the LV2 syscall subset in [`crate::lv2`]; [`Ppc64::run`]
+//!   stops when a process-exit syscall records an exit code.
 //!
 //! Not supported (fails loudly):
-//! * system calls (`sc`): there is no LV2 system layer yet;
+//! * system calls (`sc`) outside the LV2 subset in [`crate::lv2`];
 //! * privileged instructions (`mfmsr`, `mtmsr`, `rfi`, TLB ops);
 //! * atomic reservation instructions (`lwarx`, `stwcx.`, `ldarx`, `stdcx.`);
 //! * time base (`mftb`), other SPRs, `dcbz`, `fres`/`frsqrte`, indexed
@@ -35,7 +37,9 @@
 //! (unaligned multi-byte accesses succeed). `mfocrf` is decoded as `mfcr`
 //! (all CR fields are returned).
 
-use crate::elf::{ElfFile, ET_DYN, ET_EXEC, PT_LOAD};
+use crate::elf::{ElfFile, ElfHeader, ProgramHeader, ET_DYN, ET_EXEC, PT_LOAD};
+use crate::lv2::Lv2;
+use crate::self_file::SelfFile;
 use crate::{Error, Result};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -362,6 +366,7 @@ pub struct Ppc64 {
     pub fpscr: u32,
     pub memory: Memory,
     pub instructions: u64,
+    pub lv2: Lv2,
 }
 
 impl Ppc64 {
@@ -377,6 +382,7 @@ impl Ppc64 {
             fpscr: 0,
             memory,
             instructions: 0,
+            lv2: Lv2::new(),
         }
     }
 
@@ -387,41 +393,129 @@ impl Ppc64 {
     /// [`STACK_TOP`] and r1 points 16 bytes below the top.
     pub fn load_elf(data: &[u8]) -> Result<Self> {
         let elf = ElfFile::parse(data)?;
-        if elf.header.e_type == ET_DYN {
+        let mut segments: Vec<&[u8]> = Vec::with_capacity(elf.phdrs.len());
+        for ph in &elf.phdrs {
+            if ph.p_type == PT_LOAD {
+                let start = usize::try_from(ph.p_offset).map_err(|_| {
+                    Error::Format("PT_LOAD file offset does not fit in memory".into())
+                })?;
+                let len = usize::try_from(ph.p_filesz).map_err(|_| {
+                    Error::Format("PT_LOAD file size does not fit in memory".into())
+                })?;
+                let end = start.checked_add(len).ok_or_else(|| {
+                    Error::Format(format!("PT_LOAD at {:#x}: file range overflow", ph.p_vaddr))
+                })?;
+                if end > data.len() {
+                    return Err(Error::Format(format!(
+                        "PT_LOAD at {:#x}: file range {:#x}..{:#x} exceeds ELF size {:#x}",
+                        ph.p_vaddr,
+                        ph.p_offset,
+                        end,
+                        data.len()
+                    )));
+                }
+                segments.push(&data[start..end]);
+            } else {
+                segments.push(&[]);
+            }
+        }
+        Self::load_parsed(&elf.header, &elf.phdrs, &segments)
+    }
+
+    /// Load a plaintext PS3 SELF wrapping an ELF64 `ET_EXEC` PPC64 file.
+    ///
+    /// Encrypted payloads (retail SELFs) and zlib-compressed segments are
+    /// rejected loudly: this crate never decrypts or decompresses SELF data.
+    /// `ET_DYN`/PRX modules are rejected like in [`Ppc64::load_elf`].
+    pub fn load_self(data: &[u8]) -> Result<Self> {
+        let s = SelfFile::parse(data)?;
+        let eh = s
+            .elf
+            .as_ref()
+            .ok_or_else(|| Error::Format("SELF has no embedded ELF header".into()))?;
+        if s.is_encrypted() {
+            return Err(Error::Unsupported(
+                "SELF payload is encrypted; decryption is not implemented (and out of scope)"
+                    .into(),
+            ));
+        }
+        if s.is_compressed() {
+            return Err(Error::Unsupported(
+                "SELF payload is zlib-compressed; decompression is not implemented".into(),
+            ));
+        }
+        let mut segments: Vec<&[u8]> = Vec::with_capacity(s.phdrs.len());
+        for (i, ph) in s.phdrs.iter().enumerate() {
+            if ph.p_type != PT_LOAD {
+                segments.push(&[]);
+                continue;
+            }
+            let seg = s.segments.get(i).ok_or_else(|| {
+                Error::Format(format!(
+                    "SELF program header #{i} (PT_LOAD) has no segment-info entry"
+                ))
+            })?;
+            if seg.size < ph.p_filesz {
+                return Err(Error::Format(format!(
+                    "SELF segment #{i}: stored size {:#x} is smaller than p_filesz {:#x}",
+                    seg.size, ph.p_filesz
+                )));
+            }
+            let off = usize::try_from(seg.offset).map_err(|_| {
+                Error::Format(format!("SELF segment #{i}: offset does not fit in memory"))
+            })?;
+            let len = usize::try_from(ph.p_filesz).map_err(|_| {
+                Error::Format(format!("SELF segment #{i}: p_filesz does not fit in memory"))
+            })?;
+            let end = off.checked_add(len).ok_or_else(|| {
+                Error::Format(format!("SELF segment #{i}: data range overflow"))
+            })?;
+            if end > data.len() {
+                return Err(Error::Format(format!(
+                    "SELF segment #{i}: data {off:#x}..{end:#x} exceeds file size {:#x}",
+                    data.len()
+                )));
+            }
+            segments.push(&data[off..end]);
+        }
+        Self::load_parsed(eh, &s.phdrs, &segments)
+    }
+
+    /// Shared loader: validate and map `PT_LOAD` segments. `segments[i]` is
+    /// the stored file content for `phdrs[i]` (empty for non-`PT_LOAD`).
+    fn load_parsed(
+        header: &ElfHeader,
+        phdrs: &[ProgramHeader],
+        segments: &[&[u8]],
+    ) -> Result<Self> {
+        if phdrs.len() != segments.len() {
+            return Err(Error::Format(
+                "internal: program header and segment data count differ".into(),
+            ));
+        }
+        if header.e_type == ET_DYN {
             return Err(Error::Unsupported(
                 "ET_DYN/PRX loading is not implemented; only ET_EXEC plain ELF64 PPC64 is supported"
                     .into(),
             ));
         }
-        if elf.header.e_type != ET_EXEC {
+        if header.e_type != ET_EXEC {
             return Err(Error::Format(format!(
                 "ELF type {} is not ET_EXEC (2)",
-                elf.header.e_type
+                header.e_type
             )));
         }
-        let loads: Vec<_> = elf.phdrs.iter().filter(|p| p.p_type == PT_LOAD).collect();
-        if loads.is_empty() {
-            return Err(Error::Format("ELF has no PT_LOAD segments".into()));
-        }
+        let mut load_count = 0usize;
         let mut total: u64 = 0;
-        for ph in &loads {
+        for (i, ph) in phdrs.iter().enumerate() {
+            if ph.p_type != PT_LOAD {
+                continue;
+            }
+            load_count += 1;
             if ph.p_filesz > ph.p_memsz {
                 return Err(Error::Format(format!(
                     "PT_LOAD at {:#x}: p_filesz {:#x} > p_memsz {:#x}",
                     ph.p_vaddr, ph.p_filesz, ph.p_memsz
-                )));
-            }
-            let file_end = ph
-                .p_offset
-                .checked_add(ph.p_filesz)
-                .ok_or_else(|| Error::Format("PT_LOAD file range overflow".into()))?;
-            if file_end > data.len() as u64 {
-                return Err(Error::Format(format!(
-                    "PT_LOAD at {:#x}: file range {:#x}..{:#x} exceeds ELF size {:#x}",
-                    ph.p_vaddr,
-                    ph.p_offset,
-                    file_end,
-                    data.len()
                 )));
             }
             ph.p_vaddr.checked_add(ph.p_memsz).ok_or_else(|| {
@@ -433,6 +527,13 @@ impl Ppc64 {
                     ph.p_vaddr, ph.p_align
                 )));
             }
+            let stored = segments[i].len() as u64;
+            if stored < ph.p_filesz {
+                return Err(Error::Format(format!(
+                    "PT_LOAD at {:#x}: segment data is {stored:#x} bytes, p_filesz is {:#x}",
+                    ph.p_vaddr, ph.p_filesz
+                )));
+            }
             total = total
                 .checked_add(ph.p_memsz)
                 .ok_or_else(|| Error::Format("ELF load size overflow".into()))?;
@@ -442,25 +543,26 @@ impl Ppc64 {
                 )));
             }
         }
+        if load_count == 0 {
+            return Err(Error::Format("ELF has no PT_LOAD segments".into()));
+        }
         let mut memory = Memory::new();
-        for ph in &loads {
+        for (i, ph) in phdrs.iter().enumerate() {
+            if ph.p_type != PT_LOAD {
+                continue;
+            }
             memory.map_zero(ph.p_vaddr, ph.p_memsz)?;
             if ph.p_filesz > 0 {
-                let start = usize::try_from(ph.p_offset)
-                    .map_err(|_| Error::Format("PT_LOAD file offset does not fit in memory".into()))?;
                 let len = usize::try_from(ph.p_filesz)
                     .map_err(|_| Error::Format("PT_LOAD file size does not fit in memory".into()))?;
-                let end = start
-                    .checked_add(len)
-                    .ok_or_else(|| Error::Format("PT_LOAD file range overflow".into()))?;
-                memory.write_bytes(ph.p_vaddr, &data[start..end])?;
+                memory.write_bytes(ph.p_vaddr, &segments[i][..len])?;
             }
         }
         memory.map_zero(STACK_TOP - STACK_SIZE, STACK_SIZE)?;
         let sp = STACK_TOP - 16;
         memory.write_u64(sp, 0)?;
         let mut cpu = Ppc64::new(memory);
-        cpu.pc = elf.header.e_entry;
+        cpu.pc = header.e_entry;
         cpu.gpr[1] = sp;
         if cpu.pc % 4 != 0 {
             return Err(Error::Format(format!(
@@ -477,10 +579,11 @@ impl Ppc64 {
         Ok(cpu)
     }
 
-    /// Execute up to `max_steps` instructions. Returns the number executed.
+    /// Execute up to `max_steps` instructions, stopping early when a
+    /// process-exit syscall records an exit code. Returns the number executed.
     pub fn run(&mut self, max_steps: u64) -> Result<u64> {
         let mut done = 0u64;
-        while done < max_steps {
+        while done < max_steps && !self.lv2.exited() {
             self.step()?;
             done += 1;
         }
@@ -570,10 +673,15 @@ impl Ppc64 {
                 }
             }
             17 => {
-                return Err(Error::Unsupported(format!(
-                    "system call (sc) at PC {pc:#x}: no LV2 system layer is implemented (r11={:#x}, r3={:#x})",
-                    self.gpr[11], self.gpr[3]
-                )));
+                // sc: LV2 syscall. Number in r11, arguments in r3-r10, result
+                // in r3 (a 32-bit CELL_E* error code on failure).
+                let nr = self.gpr[11];
+                let mut args = [0u64; 8];
+                for (i, a) in args.iter_mut().enumerate() {
+                    *a = self.gpr[3 + i];
+                }
+                let ret = self.lv2.syscall(&mut self.memory, nr, &args)?;
+                self.gpr[3] = ret;
             }
             18 => {
                 // b / bl
@@ -2170,12 +2278,13 @@ mod tests {
     }
 
     #[test]
-    fn syscall_fails_loudly_without_lv2() {
+    fn syscall_outside_lv2_subset_fails_loudly() {
         let mut cpu = machine_with(&[0x4400_0002]);
         cpu.gpr[11] = 42;
         let err = cpu.step().unwrap_err().to_string();
-        assert!(err.contains("LV2"), "{err}");
-        assert!(err.contains("r11=0x2a"), "{err}");
+        assert!(err.contains("LV2 syscall 42"), "{err}");
+        assert!(err.contains("not implemented"), "{err}");
+        assert_eq!(cpu.pc, 0x10000, "failed sc must not advance the PC");
     }
 
     #[test]

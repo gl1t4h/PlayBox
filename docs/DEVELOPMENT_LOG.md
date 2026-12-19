@@ -329,3 +329,115 @@ installer, then published release `v0.1.0` on
   translator exists. The GUI window was viewed (layout checked); no automated
   test clicks its controls, and the installer wizard pages were not clicked.
 - The MSI is unsigned.
+
+---
+
+## 2026-12-18 — Game execution, LV2 syscall subset, RSX shader translation, signed MSI
+
+Implemented game execution, an LV2 syscall subset and RSX shader translation,
+and signed the launcher exe and MSI.
+
+### Added
+
+- `crates/tombox-ps3/src/lv2.rs`: LV2 syscall subset with the syscall number
+  in r11, arguments in r3-r10, result in r3 and 32-bit `CELL_E*` error codes:
+  1 pid, 3/22/26 process exit, 41 `sys_ppu_thread_exit`, 141/142 sleep,
+  144 timezone, 145 current time, 147 timebase frequency (79,800,000), 149
+  system time, 348/349 `sys_memory_allocate`/`sys_memory_free` (64 KiB-aligned
+  64 MiB heap at `0x2000_0000`), 402 `sys_tty_read`, 403 `sys_tty_write`
+  (4 MiB cap). Any other syscall fails loudly with its number and arguments.
+- `crates/tombox-ps3/src/exec.rs`: `load_executable`, `run_bytes` and
+  `run_disc` load `PS3_GAME/USRDIR/EBOOT.BIN` (plain ELF64 or plaintext SELF,
+  `ET_EXEC`, loader limit 64 MiB) and run it on the PPE interpreter with the
+  LV2 subset; default limit 50,000,000 instructions; returns `RunReport`
+  (executable, steps, pc, stop, tty_output) and `RunStop::Exited(code)` or
+  `RunStop::StepLimit`. 8 unit tests.
+- `crates/tombox-ps3/src/rsx.rs`: CgBinaryProgram parser (profiles 7003
+  vertex and 7004 fragment) and GLSL 330 translator for the documented opcode
+  subset; unsupported opcodes and features fail loudly with the opcode name
+  and instruction index. Unit tests in the module.
+- `crates/tombox-ps3/src/sha256.rs`: zero-dependency FIPS SHA-256 (4 vector
+  tests) for the shader cache file names.
+- `crates/tombox-ps3/src/test_support.rs`: test-only builders (PPC
+  instructions, ELF/SELF, ISO9660 image, SFO/SFB, CgBinaryProgram blobs).
+- `crates/tombox-ps3/src/shaders.rs` rewritten: scans `EBOOT.BIN` (≤64 MiB)
+  and loose `.vpo .fpo .cgb .sprx .self .elf .bin` files (≤16 MiB each) for
+  the big-endian profile magic, translates every shader before writing, then
+  writes `<vp|fp>-<sha256>.glsl` (deduped by kind + microcode) and
+  `manifest.txt`; no shaders found or any untranslatable shader fails loudly
+  and writes nothing; `.rpf` packages are not scanned. 5 unit tests.
+- `ppc.rs`: `sc` dispatches to `lv2.rs`; `load_self` and shared `load_parsed`
+  use the existing ELF loader; `run()` stops when the guest exits.
+  `boot.rs`: execution-backend step is Ok for `ET_EXEC`, Failed for
+  `ET_DYN`/PRX or an unreadable EBOOT.BIN.
+- Launcher: `LaunchOutcome` adds `ExecutionFailed(String)`, `GameExited { code,
+  steps }` and `RunLimitReached { steps }` (and keeps `ShaderCompileFailed`,
+  `PreflightBlocked`); `launch_game` runs `run_disc` after a passing preflight
+  and logs `[tty]` lines; `--launch` exits with the game exit code (low 8
+  bits) on `GameExited`, else 1; the shader step logs counts, notes and the
+  manifest path. 10 unit tests (3 new).
+- Signing: `installer/playbox-codesign.cer` (public certificate),
+  `tools/CertStoreTool.cs`, `tools/create-self-signed-cert.sh`,
+  `tools/sign-artifact.sh`, updated `tools/build-launcher-msi.sh` (signs the
+  exe before WiX packages it and the MSI after). `installer/notice.rtf`
+  updated.
+
+### Commands and results
+
+- `cargo test --release --workspace --locked` → passes; tombox-ps3 83 unit +
+  4 integration, tombox-launcher 10 unit.
+- `./tools/create-self-signed-cert.sh` → self-signed `CN=PlayBox` RSA-3072
+  SHA-256 code-signing certificate (3 years, SHA-1 thumbprint
+  `DEC177E31D2FA2CA963E809B420E9711B8EE5317`), public certificate at
+  `installer/playbox-codesign.cer` (SHA-256
+  `5adb88f10e7e72f37214f03c1fe69832970a98f330d595c2591a0911619d9835`);
+  installed with private key in `CurrentUser\My` and trusted in
+  `CurrentUser\Root` and `CurrentUser\TrustedPublisher` (the Windows security
+  confirmation dialog for the Root add was approved); `status` exits 0.
+  PowerShell hangs on this PC, so this bash script plus the C# store helper
+  replaced the earlier PowerShell script.
+- `./tools/build-launcher-msi.sh` → exit 0;
+  `target/release/playbox-launcher.exe` 13,248,152 bytes (SHA-256
+  `438ed1ff186a53d59f782a6d368ad8aa3acb6613b7f18a1d37deba7715da202c`) and
+  `target/msi/PlayBoxLauncher-0.1.0-x64.msi` 4,571,136 bytes (SHA-256
+  `e910638712841c4c2dddad70929f8e09344e336b082258b1f2949f1bad9728d2`); both
+  signed with SHA-256 and an RFC 3161 DigiCert timestamp;
+  `signtool verify /pa /v` reports 0 errors and 0 warnings for both.
+- Silent install of the signed MSI (`INSTALLFOLDER=...\Temp\PlayBoxInstallTest`)
+  → exit 0; installed `playbox-launcher.exe --version` = `PlayBox Launcher
+  0.1.0`, `signtool verify /pa` passes, Start menu shortcut created. Silent
+  uninstall → exit 0; install folder, exe and product registration removed.
+  On this PC the Start menu shortcut and `HKCU\Software\PlayBox\Launcher`
+  stayed behind because the earlier test install of the old MSI left a stale
+  product registration (`HKCU\Software\Microsoft\Installer\Products\2325B32C...`,
+  source `C:\Users\shyew\Downloads\`); the uninstall log says "Disallowing
+  uninstallation of component: {16FB2749-...} since another client exists".
+  The stale key could not be deleted (access denied); the leftover shortcut
+  and HKCU key were removed manually.
+- Launcher CLI on the GTA IV ISO (new signed build):
+  - `--version` → `PlayBox Launcher 0.1.0`, exit 0.
+  - `--compile-shaders <iso>` → `Shader compilation failed: unsupported: no
+    RSX shader programs found on this disc: scanned 1 input(s) for
+    CgBinaryProgram profiles 7003/7004 (PS3_GAME/USRDIR/EBOOT.BIN (18468872
+    bytes, scanned 18468872 bytes): 0 shader(s)); .rpf packages are not
+    scanned because RPF package parsing is not implemented`, exit 1.
+  - `--launch <iso>` → preflight reports 2 blockers (38 RAGE packages,
+    EBOOT.BIN filler), `Launch outcome: PreflightBlocked(2)`, exit 1.
+  - `--launch <iso> --compile-shaders-on-launch` → shader error, `Launch
+    stopped: shader compilation did not succeed.`, `Launch outcome:
+    ShaderCompileFailed`, exit 1.
+- Replaced the `v0.1.0` release asset with the signed MSI and updated the
+  release notes (SHA-256
+  `e910638712841c4c2dddad70929f8e09344e336b082258b1f2949f1bad9728d2`).
+
+### Remaining gaps
+
+- No PS3 game has run yet: the test disc's `EBOOT.BIN` and `.rpf` files are
+  filler, so game execution and shader translation have synthetic-fixture
+  coverage only. SPUs, PRX/NID HLE, RPF parsing, threads/filesystem syscalls
+  and an RSX GPU renderer are not implemented; unsupported features fail
+  loudly.
+- The self-signed certificate is trusted only on this PC; other PCs show an
+  unknown publisher until they trust `installer/playbox-codesign.cer`.
+- The GUI window with the new run path was not viewed; headless flows and
+  unit tests cover it. Installer wizard pages were not clicked.

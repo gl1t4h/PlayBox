@@ -5,7 +5,8 @@ mod ui;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use tombox_launcher::{
-    compile_shaders, default_shader_cache_dir, launch_game, scan_isos, APP_NAME, APP_VERSION,
+    compile_shaders, default_shader_cache_dir, launch_game, scan_isos, LaunchOutcome, APP_NAME,
+    APP_VERSION,
 };
 
 const USAGE: &str = "\
@@ -17,7 +18,9 @@ Usage:
   playbox-launcher --compile-shaders <iso>
                                         Compile shaders ahead of launch
   playbox-launcher --launch <iso> [--compile-shaders-on-launch]
-                                        Compile shaders (optional) and launch
+                                        Compile shaders (optional), boot preflight, run
+                                        EBOOT.BIN; exit code = game exit code (low 8
+                                        bits), or 1 for every other outcome
   playbox-launcher --version
   playbox-launcher --help
 ";
@@ -93,8 +96,12 @@ fn main() -> ExitCode {
             );
             print_log(&log);
             println!("Launch outcome: {outcome:?}");
-            // No outcome starts a game in this build, so every outcome fails.
-            ExitCode::FAILURE
+            // A game that exits through LV2 passes its exit code through (low
+            // 8 bits); every other outcome exits with 1.
+            match &outcome {
+                LaunchOutcome::GameExited { code, .. } => ExitCode::from(*code as u8),
+                _ => ExitCode::FAILURE,
+            }
         }
         other => usage_error(&format!("unknown argument: {other}")),
     }

@@ -2,7 +2,7 @@
 name = "tombox-launcher"
 version = "0.1.0"
 edition = "2021"
-description = "PlayBox Launcher: pick the folder that holds your PS3 ISO, compile shaders on demand or right before launch, and run the real PS3 boot preflight."
+description = "PlayBox Launcher: pick the folder that holds your PS3 ISO, compile shaders to a GLSL cache on demand or right before launch, and run the PS3 boot preflight and execution layer."
 license = "MIT OR Apache-2.0"
 
 [lib]

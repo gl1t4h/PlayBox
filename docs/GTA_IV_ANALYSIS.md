@@ -134,12 +134,31 @@ RESULT: cannot boot (2 blocker(s))
 The RAGE line is abbreviated here: the tool lists all 38 packages with size,
 first bytes and entropy (7.9966 to 7.9977 bits/byte over 65,536 bytes each).
 
+## Launcher output with the current build
+
+```
+$ playbox-launcher --compile-shaders "<iso>"
+Shader compilation failed: unsupported: no RSX shader programs found on this disc: scanned 1 input(s) for CgBinaryProgram profiles 7003/7004 (PS3_GAME/USRDIR/EBOOT.BIN (18468872 bytes, scanned 18468872 bytes): 0 shader(s)); .rpf packages are not scanned because RPF package parsing is not implemented
+exit 1
+
+$ playbox-launcher --launch "<iso>"
+(preflight: 3 ok, 2 blockers) -> Launch outcome: PreflightBlocked(2)
+exit 1
+
+$ playbox-launcher --launch "<iso>" --compile-shaders-on-launch
+(shader error) -> Launch stopped: shader compilation did not succeed.
+Launch outcome: ShaderCompileFailed
+exit 1
+```
+
 ## Conclusion
 
 1. The disc metadata is readable and valid (GTA IV, BLUS30127, bootable).
 2. The executable and package payloads are high-entropy filler, not valid SELF
    or RPF data (EBOOT.BIN and all 38 `.rpf` packages). The game cannot be
-   loaded or executed from this image.
-3. Even with a valid disc, the PS3 port has no Cell CPU emulation, RSX GPU
-   backend or PRX/NID system-library layer yet. Those are the next major
-   subsystems.
+   loaded or executed from this image, and it has no shader blob to translate.
+3. Even with a valid disc, the PS3 port has no Cell SPU emulation, no PRX/NID
+   system-library layer and no RSX GPU backend. A plain ELF or plaintext SELF
+   `ET_EXEC` `EBOOT.BIN` can run on the PPE interpreter with the LV2 syscall
+   subset, and CgBinaryProgram shaders can be translated to GLSL 330 text, but
+   nothing is drawn. Those are the next major subsystems.

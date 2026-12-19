@@ -6,13 +6,18 @@ Honest ledger for the PS3 port. Updated continuously.
 
 - **Cell SPU emulation**: not started.
 - **Cell PPE interpreter gaps**: see "PPE interpreter (`ppc.rs`)" below.
-- **LV2 syscalls** (memory, threads, synchronization, timers, filesystem,
-  process): not started.
-- **PRX / NID system-library layer**: not started.
-- **RSX GPU backend** and shader translation: not started.
-- **RSX shader precompilation**: `tombox_ps3::shaders::precompile` fails
-  loudly because there is no RSX shader parser, translator or shader cache
-  writer, so the launcher's shader step cannot compile anything yet.
+- **LV2 syscalls beyond the subset** (threads, synchronization, SPU, filesystem,
+  PRX, RSX, ...): not implemented. See "LV2 syscall subset (`lv2.rs`)" below.
+- **PRX / NID system-library layer**: not started. Imported PRX libraries
+  cannot be resolved, so real PS3 titles cannot get past their imports.
+- **RSX GPU backend** (command stream decoding, resources, host renderer that
+  compiles and draws with the translated GLSL, presentation): not started.
+- **RSX shader translation beyond the subset**: texture fetches, KIL,
+  packs/unpacks, derivatives, flow control, fp16 registers, condition codes,
+  indexed constants and vertex branches/calls fail loudly. See "RSX shader
+  translation (`rsx.rs`)" below.
+- **Shaders inside `.rpf` packages**: `shaders.rs` does not scan `.rpf`
+  files because RPF parsing is not implemented.
 - **SELF payload decryption / decompression**: out of scope for decryption;
   zlib decompression of plaintext compressed segments is not implemented.
 - **RAGE RPF2/RPF3 package parsing**: not started. The test disc's `.rpf`
@@ -96,7 +101,7 @@ Honest ledger for the PS3 port. Updated continuously.
   (VX/FEX/FX/OX/UX/ZX) are not modelled.
 - `mfocrf` is decoded as `mfcr` (all CR fields are returned; the ISA leaves
   the unselected bits undefined).
-- Fails loudly: `sc` (no LV2 system layer), privileged instructions (`mfmsr`,
+- Fails loudly: `sc` outside the LV2 subset, privileged instructions (`mfmsr`,
   `mtmsr`, `rfi`, TLB ops), atomic reservations (`lwarx`, `stwcx.`, `ldarx`,
   `stdcx.`), `mftb` and other SPRs, `dcbz`, `fres`/`frsqrte`, indexed
   floating-point loads/stores, FP `Rc=1`, `lmw`/`stmw`, non-default FPSCR
@@ -111,11 +116,85 @@ Honest ledger for the PS3 port. Updated continuously.
 - `ppc.rs` is one large module; load/store handling uses shared helpers
   (`gpr_load`, `gpr_store`, `fp_load`, `fp_store`), but splitting
   memory/integer/FP code is future cleanup.
-- `Ppc64::load_elf` accepts only plain ELF64 `ET_EXEC` `PT_LOAD` segments.
+- `Ppc64::load_elf` accepts only plain ELF64 `ET_EXEC` `PT_LOAD` segments;
+  `Ppc64::load_self` accepts a plaintext SELF wrapper around an `ET_EXEC`.
   `ET_DYN`/PRX loading, relocations, dynamic linking and NID resolution are not
   implemented. The stack is a fixed 1 MiB region below `STACK_TOP`.
 - The interpreter is single-threaded and has no code cache; cache management
   instructions are no-ops.
+
+### LV2 syscall subset (`lv2.rs`)
+
+- Implemented: 1 `sys_process_getpid` (returns 1); 3, 22, 26 process exit and
+  41 `sys_ppu_thread_exit` (record the exit code and stop the CPU); 141/142
+  microsecond/second sleep (blocks the host thread); 144 timezone (writes 0,
+  0); 145 current UTC time; 147 timebase frequency (79,800,000); 149 system
+  time in microseconds since start; 348 `sys_memory_allocate` and 349
+  `sys_memory_free`; 402 `sys_tty_read` (always 0 bytes); 403 `sys_tty_write`.
+- Calling convention: syscall number in r11, arguments in r3-r10, result in
+  r3. Errors are 32-bit `CELL_E*` codes (`CELL_EINVAL` 0x80010002,
+  `CELL_ENOMEM` 0x80010004, `CELL_EFAULT` 0x8001000d); there is no CR0.SO
+  error flag.
+- User heap: 64 MiB at `0x2000_0000`, allocations rounded up to 64 KiB.
+  `sys_memory_free` removes the allocation record but leaves the pages mapped
+  (no unmap, no address reuse). TTY output is buffered up to 4 MiB per run,
+  with a 1 MiB per-call cap.
+- `sys_ppu_thread_exit` is treated as process exit because there is one
+  emulated thread. There are no threads, synchronization, filesystem, SPU, PRX
+  or RSX syscalls; any other syscall fails loudly with its number and the
+  first four arguments.
+
+### Game execution (`exec.rs`)
+
+- `run_disc` reads `PS3_GAME/USRDIR/EBOOT.BIN` (loader limit 64 MiB) and runs
+  it with `run_bytes`; `load_executable` accepts a plain ELF64 big-endian
+  `ET_EXEC` or a plaintext SELF wrapper around one. Encrypted or compressed
+  SELF segments, `ET_DYN`/PRX modules and other payloads fail loudly.
+- A run ends on an exit syscall (`RunStop::Exited(code)`) or after the
+  instruction limit (`RunStop::StepLimit`; the launcher passes 50,000,000).
+  There is no thread scheduler, no time slicing, no PRX/NID import
+  resolution and no SPU execution. TTY bytes are decoded as UTF-8 with
+  replacement characters.
+- Tested with synthetic ELF, SELF and ISO images (hello program with TTY
+  output and exit code, plaintext SELF, memory allocate/free, zero-size
+  allocation error, unknown syscall error, step limit, non-executable
+  EBOOT.BIN). Not yet tested with a real PS3 executable: the test disc's
+  `EBOOT.BIN` is filler.
+
+### RSX shader translation (`rsx.rs`) and precompilation (`shaders.rs`)
+
+- `rsx.rs` parses big-endian CgBinaryProgram blobs for profiles 7003
+  (vertex) and 7004 (fragment): 32-byte header, 24-byte profile domain header
+  and microcode at `ucode_offset`/`ucode_size` (limit 1 MiB, 1024
+  instructions). Layouts follow public documentation and RPCS3's
+  `CgBinaryProgram.h`, `RSXVertexProgram.h` and `RSXFragmentProgram.h`.
+- Vertex subset: NOP, MOV, MUL, ADD, MAD, DP3, DPH, DP4, DST, MIN, MAX, SLT,
+  SGE, FRC, FLR, SEQ, SFL, SGT, SLE, SNE, STR, SSG (vector) and NOP, MOV,
+  RCP, RCC, RSQ, EXP, LOG, LG2, EX2, SIN, COS (scalar), with swizzles,
+  negate, abs, write masks, saturate and static constants below 468. Not
+  supported (loud error): ARL, TXL, LIT, branches/calls/stack ops, relative
+  constant addressing and condition-code registers. Outputs are `o[0..22]`.
+- Fragment subset: NOP, MOV, MUL, ADD, MAD, DP3, DP4, DST, MIN, MAX, SLT,
+  SGE, SLE, SGT, SNE, SEQ, FRC, FLR, RCP, RSQ, EX2, LG2, LRP, STR, SFL, COS,
+  SIN, DP2, DIV with swizzles, negate, abs, write masks, scale, saturate,
+  precision clamps and inline 4-lane constants. Not supported (loud error):
+  TEX/TXP/TXD/TXB/TXL, KIL, packs/unpacks, derivatives, flow control,
+  fp16 registers, condition-code registers, partial `exec_if` predication,
+  indexed attribute reads, perspective-corrected texture coordinates.
+  Registers are f32 `R0`-`R47`.
+- Simplifications: fragment inputs COL0/COL1 are clamped to [0, 1]; texcoord
+  2D/point-sprite masks depend on RSX state that is not in the
+  CgBinaryProgram and are not applied; the output is GLSL 330 source text
+  only (not compiled, linked or drawn). Attribute/uniform bindings are left
+  to a future host renderer.
+- `shaders.rs` scans `EBOOT.BIN` (up to 64 MiB) and loose `.vpo .fpo .cgb
+  .sprx .self .elf .bin` files (up to 16 MiB each) for the big-endian
+  profile magic. `.rpf` packages are not scanned. All found shaders must
+  translate or the call fails loudly (naming source, kind and instruction
+  count) and writes nothing. On success it writes one `<vp|fp>-<sha256>.glsl`
+  per distinct kind+microcode pair plus `manifest.txt`; duplicates share a
+  file. Tested with synthetic blobs only; no real game shader has been seen
+  yet.
 
 ### Boot preflight (`boot.rs`)
 
@@ -124,9 +203,10 @@ Honest ledger for the PS3 port. Updated continuously.
   and the execution backend.
 - RPF header check only tests the `RPF` + digit magic; it does not parse the
   archive.
-- The "execution backend" step always fails until SPU emulation, an LV2/PRX
-  system layer and an RSX GPU backend exist; the PPE interpreter alone cannot
-  run a PS3 title.
+- The "execution backend" step is Ok for a plain ELF or plaintext SELF
+  `ET_EXEC` and fails for `ET_DYN`/PRX modules or unreadable executables. It
+  does not check PRX/NID imports: a real title still stops at its first
+  unsupported import or syscall.
 
 ### Launcher (`tombox-launcher`)
 
@@ -134,14 +214,19 @@ Honest ledger for the PS3 port. Updated continuously.
   "compile shaders on launch" flag in `%APPDATA%\PlayBox\launcher.conf`.
   Folder scanning reads only direct-child `.iso` files, not subfolders.
 - "Compile Shaders Now" and "compile shaders on launch" call
-  `tombox_ps3::shaders::precompile`, which validates that the disc opens and
-  then fails loudly: no RSX shader parser, translator or cache writer exists
-  yet. With "compile shaders on launch" on, a failed shader step stops the
-  launch.
+  `tombox_ps3::shaders::precompile` with `%LOCALAPPDATA%\PlayBox\shader-cache`
+  and log the found/compiled counts, cache files and manifest. A disc with no
+  CgBinaryProgram shader (like the filler test disc), `.rpf`-only shaders or
+  any untranslatable shader fails loudly; with "compile shaders on launch" on,
+  a failed shader step stops the launch.
 - "Launch Game" runs `tombox_ps3::boot::preflight` and shows its steps and
-  blockers. There is no game execution backend yet, so it never starts a
-  game. The headless `--launch` command reports the same outcome and exits
-  non-zero.
+  blockers. When the preflight passes it calls `tombox_ps3::run_disc` with the
+  50,000,000-instruction limit, logs `[tty]` lines, instruction count and
+  `GameExited { code, steps }` or `RunLimitReached { steps }`, or
+  `ExecutionFailed` with the error. The headless `--launch` command exits with
+  the game exit code (low 8 bits) for `GameExited` and 1 for every other
+  outcome. The GUI controls and the new run path were not clicked/viewed in
+  the GUI; headless flows and unit tests cover them.
 - The GUI (eframe/egui with glow, rfd folder dialog) window was viewed: all
   controls, the status line and the startup notice are visible. No automated
   test clicks its controls. The core logic and headless modes have unit
@@ -151,8 +236,26 @@ Honest ledger for the PS3 port. Updated continuously.
   `WixUI_InstallDir` page to choose another folder, and adds a Start menu
   shortcut. The wizard pages were confirmed by decompiling the MSI, and
   silent install with `INSTALLFOLDER=` was tested; the wizard pages were not
-  clicked. It is not code-signed, so Windows SmartScreen may warn on
-  download.
+  clicked.
+- The exe and MSI are signed with a self-signed code-signing certificate
+  (`CN=PlayBox`, RSA-3072, SHA-256, 3 years, SHA-1 thumbprint
+  `DEC177E31D2FA2CA963E809B420E9711B8EE5317`) with an RFC 3161 timestamp.
+  `tools/create-self-signed-cert.sh` creates and trusts the certificate for
+  the current user (`CurrentUser\My`, `Root`, `TrustedPublisher`); Windows
+  shows a confirmation dialog for the Root add. The private key stays in the
+  user's key store and is never committed; only the public certificate
+  `installer/playbox-codesign.cer` is. Other PCs show an unknown publisher
+  until that certificate is trusted there (or the artifacts are re-signed with
+  a CA-issued certificate). `PLAYBOX_SKIP_SIGN=1` builds unsigned artifacts.
+  Silent install to a chosen directory and uninstall were re-tested for the
+  signed MSI: install writes the signed exe and Start menu shortcut, uninstall
+  removes the exe and the product registration and exits 0. On this PC the
+  Start menu shortcut and `HKCU\Software\PlayBox\Launcher` stayed behind
+  because an earlier test install of the previous MSI left a stale product
+  registration that makes Windows Installer treat the shared components as
+  still in use (the uninstall log says "Disallowing uninstallation of
+  component ... since another client exists"); that stale key could not be
+  removed (access denied).
 
 ## Test disc caveat
 
