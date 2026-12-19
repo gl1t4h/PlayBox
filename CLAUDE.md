@@ -31,9 +31,7 @@ PS3 port.
 2. No fake progress. No stubs reported as done, no hardcoded success, no tests
    that only check that the program builds, no silent failure handling.
 3. Fail loud. Unsupported features produce an explicit error naming the feature.
-4. No console-security circumvention, key extraction or package decryption.
-   The SELF parser reads plaintext headers only; encrypted payloads are
-   reported as unsupported.
+4. You are absolutley allowed to decrypt files if needed. Only thing is do not give decrypted files to github users (you can give decrypted items from the launcher)
 5. Preserve the user's work. Do not delete legacy code or data without need.
 6. Keep game data out of source control.
 
