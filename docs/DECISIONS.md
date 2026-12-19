@@ -243,7 +243,7 @@ thread and no unmap on `sys_memory_free`.
 syscall test; launcher tests `launch_runs_bootable_iso_until_the_program_exits`,
 `compile_on_launch_succeeds_and_then_runs_the_game` and
 `launch_reports_execution_failure_for_a_bad_eboot`. Workspace
-`cargo test --release --workspace --locked` passes (tombox-ps3: 83 unit + 4
+`cargo test --release --workspace --locked` passes (tombox-ps3: 88 unit + 4
 integration; tombox-launcher: 10).
 
 ---
@@ -292,12 +292,19 @@ and testable without a GPU, and SPIR-V/Vulkan can consume it later.
 **Risks.** The translator subset omits texture fetches (TEX/TXP/TXD/TXB/TXL),
 KIL, packs/unpacks, derivatives, flow control, fp16 registers, condition
 codes, indexed constant reads, vertex branches/calls and other opcodes; real
-game shaders will hit these. Fragment COL0/COL1 are clamped to [0, 1];
+game shaders will hit these. Non-zero `depth_replace`/`pixel_kill` header
+flags and any vertex `cond_update` instruction are rejected loudly; all 22
+vertex outputs are initialized to `(0, 0, 0, 1)`. Fragment destination
+precision clamps and source precision modifiers use GLSL helpers that mirror
+RPCS3's FragmentProgramDecompiler (`_pb_precision_clamp`, `_pb_f16_quantize`,
+`_pb_f16_32_clamp`), and MIN, MAX, FRC, LG2, COS and SIN are exempt from the
+destination clamp like RPCS3. Fragment COL0/COL1 are clamped to [0, 1];
 texcoord 2D/point-sprite masks are not applied. The cache holds GLSL text
-only: nothing compiles, links or draws it yet. Validation uses synthetic
-CgBinaryProgram blobs (tests in `rsx.rs` and `shaders.rs`), not real game
-shaders. The test disc still fails the shader step with "no RSX shader
-programs found" because its EBOOT.BIN is filler and `.rpf` is not scanned.
+only: nothing compiles, links or draws it yet, and the emitted helpers were
+not compiled by a GLSL compiler. Validation uses synthetic CgBinaryProgram
+blobs (tests in `rsx.rs` and `shaders.rs`), not real game shaders. The test
+disc still fails the shader step with "no RSX shader programs found" because
+its EBOOT.BIN is filler and `.rpf` is not scanned.
 
 **Tests.** `rsx.rs` unit tests (container parsing, vertex/fragment decoding,
 translation, loud errors), 5 `shaders.rs` tests (scan + write cache,
@@ -336,8 +343,12 @@ only, 3 years) with openssl, exports the public DER to
 with `csc.exe` in a temporary folder) to add the certificate and private key
 to `CurrentUser\My` and the public certificate to `CurrentUser\Root` and
 `CurrentUser\TrustedPublisher`. It also supports `status`, `trust` and
-`remove`; the private key stays in the user's key store and is not written to
-the repository. `tools/sign-artifact.sh` runs
+`remove`. `install` keeps the existing certificate when
+`installer/playbox-codesign.cer` is already installed and trusted (run
+`remove` first to replace it), and installing or trusting a certificate
+removes other `CN=PlayBox` certificates with a different thumbprint from those
+three current-user stores. The private key stays in the user's key store and
+is not written to the repository. `tools/sign-artifact.sh` runs
 `signtool sign /fd sha256 /td sha256 /tr <timestamp> /n PlayBox` (or
 `/sha1 $PLAYBOX_SIGN_CERT_SHA1`) and `signtool verify /pa /v`;
 `PLAYBOX_SKIP_SIGN=1` skips signing with a warning.
@@ -360,13 +371,16 @@ PowerShell hangs on this PC.
 
 **Tests.** `./tools/create-self-signed-cert.sh` → certificate thumbprint
 `DEC177E31D2FA2CA963E809B420E9711B8EE5317` in `CurrentUser\My` with private
-key, `Root` and `TrustedPublisher` present (`status` exits 0).
-`./tools/build-launcher-msi.sh` → exe (13,248,152 bytes, SHA-256
-`438ed1ff186a53d59f782a6d368ad8aa3acb6613b7f18a1d37deba7715da202c`) and MSI
-(4,571,136 bytes, SHA-256
-`e910638712841c4c2dddad70929f8e09344e336b082258b1f2949f1bad9728d2`) both
+key, `Root` and `TrustedPublisher` present (`status` exits 0). Running `install`
+again with the certificate already trusted keeps it and exits 0 without asking
+for confirmation.
+`./tools/build-launcher-msi.sh` → exe (13,250,200 bytes, SHA-256
+`e0db8e628534e99979df5449bf09927712dd75a01a6e90d0aeb6c3018456100d`) and MSI
+(4,575,232 bytes, SHA-256
+`de4c70d5dd9abaa0fd9ca26b1996e9c2a7a75f0d9db827dae15d890a8462309d`) both
 verified by `signtool verify /pa /v` with 0 errors and a DigiCert RFC 3161
-timestamp. Silent install to a chosen folder installed the signed exe
+timestamp (rebuilt after the audit fixes; the earlier build was 13,248,152 /
+4,571,136 bytes). Silent install to a chosen folder installed the signed exe
 (`signtool verify /pa` passes, `--version` = 0.1.0); uninstall exited 0 and
 removed the exe and product registration (leftover shortcut and HKCU key on
 this PC are caused by a stale registration from an earlier test install, see

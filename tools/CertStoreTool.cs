@@ -42,6 +42,7 @@ class CertStoreTool
                 }
                 if (args[0] == "trust")
                 {
+                    RemoveOtherCertsWithSubject(cer.Subject, cer.Thumbprint);
                     AddToStore(StoreName.Root, cer, "Root");
                     AddToStore(StoreName.TrustedPublisher, cer, "TrustedPublisher");
                     return PrintStatus(cer) ? 0 : 1;
@@ -89,6 +90,11 @@ class CertStoreTool
             return false;
         }
 
+        // Keep one PlayBox certificate per store: remove certificates with the
+        // same subject and a different thumbprint so signtool /n PlayBox cannot
+        // pick a stale certificate.
+        RemoveOtherCertsWithSubject(cer.Subject, cer.Thumbprint);
+
         X509Store my = new X509Store(StoreName.My, StoreLocation.CurrentUser);
         my.Open(OpenFlags.ReadWrite);
         try
@@ -110,6 +116,39 @@ class CertStoreTool
         AddToStore(StoreName.TrustedPublisher, cer, "TrustedPublisher");
 
         return PrintStatus(cer);
+    }
+
+    static void RemoveOtherCertsWithSubject(string subject, string keepThumbprint)
+    {
+        StoreName[] names = new StoreName[] { StoreName.My, StoreName.TrustedPublisher, StoreName.Root };
+        for (int i = 0; i < names.Length; i++)
+        {
+            X509Store store = new X509Store(names[i], StoreLocation.CurrentUser);
+            bool opened = false;
+            try
+            {
+                store.Open(OpenFlags.ReadWrite);
+                opened = true;
+                X509Certificate2Collection found = store.Certificates.Find(
+                    X509FindType.FindBySubjectDistinguishedName, subject, false);
+                foreach (X509Certificate2 c in found)
+                {
+                    if (!string.Equals(c.Thumbprint, keepThumbprint, StringComparison.OrdinalIgnoreCase))
+                    {
+                        store.Remove(c);
+                        Console.WriteLine("Removed old certificate " + c.Thumbprint +
+                            " from CurrentUser\\" + names[i] + ".");
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                if (opened) { throw; }
+                Console.Error.WriteLine("warning: could not check CurrentUser\\" + names[i] +
+                    " for old certificates: " + e.Message);
+            }
+            finally { if (opened) { store.Close(); } }
+        }
     }
 
     static void AddToStore(StoreName name, X509Certificate2 cert, string label)

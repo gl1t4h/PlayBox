@@ -430,6 +430,42 @@ and signed the launcher exe and MSI.
   release notes (SHA-256
   `e910638712841c4c2dddad70929f8e09344e336b082258b1f2949f1bad9728d2`).
 
+### Follow-up audit fixes (2026-12-18)
+
+- `rsx.rs`: reject non-zero `depth_replace` and `pixel_kill` header flags;
+  reject `cond_update` on every vertex instruction; destination precision
+  clamp exemptions aligned with RPCS3 (MIN, MAX, FRC, LG2, COS, SIN; FLR is
+  clamped); HALF destination clamp uses `_pb_f16_32_clamp` and source
+  precision modifiers use `_pb_f16_quantize` / `_pb_precision_clamp`
+  (RPCS3-compatible GLSL helpers emitted on demand); all 22 vertex outputs
+  `o[0..21]` initialized to `(0, 0, 0, 1)`; removed dead checks (4-bit
+  `input_src` range, unreachable dest precision value 5); docs corrected from
+  `o[0..22]` to `o[0..21]`. New tests: vertex `cond_update` rejection,
+  fragment depth_replace/pixel_kill rejection, precision helper cases,
+  vertex output initialization.
+- `lv2.rs`: syscall 145 (`sys_time_get_current_time`) returns `CELL_EFAULT`
+  for null or unmapped pointers (including a pointer that crosses into an
+  unmapped page) instead of a host execution error; 2 new unit tests.
+- `tools/create-self-signed-cert.sh`: `install` keeps an already installed and
+  trusted `installer/playbox-codesign.cer` (run `remove` first to replace).
+  `tools/CertStoreTool.cs`: installing or trusting a certificate removes other
+  `CN=PlayBox` certificates with a different thumbprint from
+  `CurrentUser\My`, `Root` and `TrustedPublisher`.
+- Skipped as not worth the risk now: splitting `rsx.rs`, deduplicating
+  launcher test builders, unifying `EBOOT_PATH`/boot classification.
+- Commands and results: `cargo test --release --workspace --locked` → passes
+  (tombox-ps3 88 unit + 4 integration; tombox-launcher 10 unit);
+  `./tools/create-self-signed-cert.sh status` → exit 0;
+  `./tools/create-self-signed-cert.sh install` with the existing trusted
+  certificate → exit 0, kept the certificate without a Root confirmation
+  dialog; `./tools/build-launcher-msi.sh` → exit 0, exe 13,250,200 bytes
+  (SHA-256 `e0db8e628534e99979df5449bf09927712dd75a01a6e90d0aeb6c3018456100d`),
+  MSI 4,575,232 bytes (SHA-256
+  `de4c70d5dd9abaa0fd9ca26b1996e9c2a7a75f0d9db827dae15d890a8462309d`), both
+  signed with SHA-256 and an RFC 3161 DigiCert timestamp, `signtool verify
+  /pa /v` 0 errors and 0 warnings for both. Replaced the `v0.1.0` release
+  asset with the rebuilt signed MSI and updated the release notes.
+
 ### Remaining gaps
 
 - No PS3 game has run yet: the test disc's `EBOOT.BIN` and `.rpf` files are

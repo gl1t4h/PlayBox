@@ -87,6 +87,16 @@ impl Lv2 {
         Ok(code as u64)
     }
 
+    /// True when all bytes of `[addr, addr + len)` are in mapped pages
+    /// (`len` is at most one page here, so checking the first and last byte
+    /// covers both pages a write may touch).
+    fn range_mapped(memory: &Memory, addr: u64, len: u64) -> bool {
+        match addr.checked_add(len - 1) {
+            Some(last) => memory.is_mapped(addr) && memory.is_mapped(last),
+            None => false,
+        }
+    }
+
     fn note_exit(&mut self, code: u64) -> Result<u64> {
         self.exit_code = Some(code as u32 as i32);
         Self::cell_err(CELL_OK)
@@ -128,6 +138,11 @@ impl Lv2 {
             }
             // sys_time_get_current_time(u64 *sec, u64 *nsec)
             145 => {
+                if !Self::range_mapped(memory, args[0], 8)
+                    || !Self::range_mapped(memory, args[1], 8)
+                {
+                    return Self::cell_err(CELL_EFAULT);
+                }
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default();
@@ -231,5 +246,50 @@ impl Lv2 {
         self.heap_mapped += aligned;
         self.allocations.insert(addr, aligned);
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_time_returns_efault_for_null_and_unmapped_pointers() {
+        let mut lv2 = Lv2::new();
+        let mut memory = Memory::new();
+        memory.map_zero(0x1000, 0x2000).unwrap();
+
+        let args = [0x1000u64, 0x2000, 0, 0, 0, 0, 0, 0];
+        assert_eq!(lv2.syscall(&mut memory, 145, &args).unwrap(), u64::from(CELL_OK));
+        assert!(memory.read_u64(0x1000).unwrap() > 1_600_000_000);
+        assert!(memory.read_u64(0x2000).unwrap() < 1_000_000_000);
+
+        let args = [0u64, 0x2000, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            lv2.syscall(&mut memory, 145, &args).unwrap(),
+            u64::from(CELL_EFAULT)
+        );
+        let args = [0x1000u64, 0x9000, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            lv2.syscall(&mut memory, 145, &args).unwrap(),
+            u64::from(CELL_EFAULT)
+        );
+        // A pointer whose 8-byte value crosses into an unmapped page.
+        let args = [0x2ffcu64, 0x2000, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            lv2.syscall(&mut memory, 145, &args).unwrap(),
+            u64::from(CELL_EFAULT)
+        );
+    }
+
+    #[test]
+    fn unknown_syscall_fails_loudly_with_number_and_arguments() {
+        let mut lv2 = Lv2::new();
+        let mut memory = Memory::new();
+        let args = [1u64, 2, 3, 4, 0, 0, 0, 0];
+        let err = lv2.syscall(&mut memory, 1234, &args).unwrap_err().to_string();
+        assert!(err.contains("LV2 syscall 1234"), "{err}");
+        assert!(err.contains("not implemented"), "{err}");
+        assert!(err.contains("r3=0x1"), "{err}");
     }
 }

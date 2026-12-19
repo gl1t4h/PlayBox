@@ -74,6 +74,11 @@ case "$cmd" in
     exit $?
     ;;
   install)
+    if [ -f "$CER_REL" ] && run_tool status "$CER_WIN" >/dev/null 2>&1; then
+      echo "Certificate already installed and trusted for the current user; keeping the existing certificate."
+      echo "Run '$0 remove' first to replace it."
+      exit 0
+    fi
     ;;
   *)
     echo "usage: $0 [install|status|trust|remove]" >&2

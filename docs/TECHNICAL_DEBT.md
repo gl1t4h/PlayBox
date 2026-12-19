@@ -173,20 +173,35 @@ Honest ledger for the PS3 port. Updated continuously.
   RCP, RCC, RSQ, EXP, LOG, LG2, EX2, SIN, COS (scalar), with swizzles,
   negate, abs, write masks, saturate and static constants below 468. Not
   supported (loud error): ARL, TXL, LIT, branches/calls/stack ops, relative
-  constant addressing and condition-code registers. Outputs are `o[0..22]`.
+  constant addressing and condition-code registers (`cond_test_enable` with
+  `cond != 7`, or any instruction with `cond_update`). Outputs are the 22
+  registers `o[0..21]`; all 22 are initialized to `vec4(0, 0, 0, 1)` before
+  the program runs, like RPCS3.
 - Fragment subset: NOP, MOV, MUL, ADD, MAD, DP3, DP4, DST, MIN, MAX, SLT,
   SGE, SLE, SGT, SNE, SEQ, FRC, FLR, RCP, RSQ, EX2, LG2, LRP, STR, SFL, COS,
   SIN, DP2, DIV with swizzles, negate, abs, write masks, scale, saturate,
-  precision clamps and inline 4-lane constants. Not supported (loud error):
-  TEX/TXP/TXD/TXB/TXL, KIL, packs/unpacks, derivatives, flow control,
-  fp16 registers, condition-code registers, partial `exec_if` predication,
-  indexed attribute reads, perspective-corrected texture coordinates.
-  Registers are f32 `R0`-`R47`.
+  precision clamps and inline 4-lane constants. Destination precision clamps
+  and source precision modifiers use GLSL helpers that mirror RPCS3's
+  FragmentProgramDecompiler: `_pb_precision_clamp` flushes NaNs, -0 and
+  denormals to +0 before clamping (FIXED12 -2..2, FIXED9 -1..1, SATURATE
+  0..1), `_pb_f16_quantize` is the HALF source modifier (10-bit mantissa,
+  |x| >= 65536 to signed infinity) and `_pb_f16_32_clamp` is the HALF
+  destination clamp (flushes denormals, |x| >= 65536 to signed infinity).
+  MIN, MAX, FRC, LG2, COS and SIN are exempt from the destination clamp,
+  like RPCS3. Not supported (loud error): TEX/TXP/TXD/TXB/TXL, KIL, a
+  non-zero pixel-kill header flag, depth replacement (non-zero
+  `depth_replace`), packs/unpacks, derivatives, flow control, fp16 registers,
+  condition-code registers, partial `exec_if` predication, indexed attribute
+  reads, perspective-corrected texture coordinates. Registers are f32
+  `R0`-`R47`.
 - Simplifications: fragment inputs COL0/COL1 are clamped to [0, 1]; texcoord
   2D/point-sprite masks depend on RSX state that is not in the
   CgBinaryProgram and are not applied; the output is GLSL 330 source text
-  only (not compiled, linked or drawn). Attribute/uniform bindings are left
-  to a future host renderer.
+  only (not compiled or checked by a GLSL compiler, not linked or drawn;
+  this includes the emitted precision helper functions). Attribute/uniform
+  bindings are left to a future host renderer. `rsx.rs` is one large module
+  (parser, translator and tests) like `ppc.rs`; split it when the RSX command
+  stream or more opcodes are added.
 - `shaders.rs` scans `EBOOT.BIN` (up to 64 MiB) and loose `.vpo .fpo .cgb
   .sprx .self .elf .bin` files (up to 16 MiB each) for the big-endian
   profile magic. `.rpf` packages are not scanned. All found shaders must
@@ -242,7 +257,11 @@ Honest ledger for the PS3 port. Updated continuously.
   `DEC177E31D2FA2CA963E809B420E9711B8EE5317`) with an RFC 3161 timestamp.
   `tools/create-self-signed-cert.sh` creates and trusts the certificate for
   the current user (`CurrentUser\My`, `Root`, `TrustedPublisher`); Windows
-  shows a confirmation dialog for the Root add. The private key stays in the
+  shows a confirmation dialog for the Root add. `install` keeps the existing
+  certificate when `installer/playbox-codesign.cer` is already installed and
+  trusted (run `remove` first to replace it), and installing or trusting a
+  certificate removes other `CN=PlayBox` certificates with a different
+  thumbprint from those three current-user stores. The private key stays in the
   user's key store and is never committed; only the public certificate
   `installer/playbox-codesign.cer` is. Other PCs show an unknown publisher
   until that certificate is trusted there (or the artifacts are re-signed with

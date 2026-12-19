@@ -45,7 +45,7 @@ PS3 port.
   RSX CgBinaryProgram parsing and GLSL 330 translation (`rsx.rs`), shader
   precompilation (`shaders.rs`: scans EBOOT.BIN and loose files, writes
   `<vp|fp>-<sha256>.glsl` + `manifest.txt`), fail-loud boot preflight.
-  83 unit tests and 4 integration tests pass.
+  88 unit tests and 4 integration tests pass.
 - `ps3-inspect`, `ps3-boot` and `ps3-run` binaries.
 - `crates/tombox-launcher`: Windows launcher (`playbox-launcher.exe`, eframe
   GUI + headless flags) with a saved game folder, `.iso` list, "Compile

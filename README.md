@@ -155,8 +155,10 @@ user's key store and is never written to the repository.
 `csc.exe`, which compiles `tools/CertStoreTool.cs` into a temporary folder)
 adds the certificate and private key to `CurrentUser\My` and the public
 certificate to `CurrentUser\Root` and `CurrentUser\TrustedPublisher`; Windows
-shows a security confirmation dialog for the Root store add. The script also
-takes `status`, `trust` and `remove`. `tools/sign-artifact.sh <file>` signs and
+shows a security confirmation dialog for the Root store add. `install` keeps
+the existing certificate when it is already installed and trusted; run
+`remove` first to replace it. The script also takes `status`, `trust` and
+`remove`. `tools/sign-artifact.sh <file>` signs and
 verifies artifacts (`PLAYBOX_SIGN_CERT_SUBJECT`, `PLAYBOX_SIGN_CERT_SHA1`,
 `PLAYBOX_SIGNTOOL`, `PLAYBOX_TIMESTAMP_URL` override the defaults). On a PC
 that does not trust the certificate, Windows shows an unknown publisher;

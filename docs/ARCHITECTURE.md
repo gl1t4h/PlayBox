@@ -129,7 +129,7 @@ The preflight never claims a game can run when a required layer is missing.
 | 41 | `sys_ppu_thread_exit` | records the exit code and stops the CPU |
 | 141, 142 | `sys_timer_usleep`, `sys_timer_sleep` | host sleep |
 | 144 | `sys_time_get_timezone` | writes 0 and 0 |
-| 145 | `sys_time_get_current_time` | host UTC seconds and nanoseconds |
+| 145 | `sys_time_get_current_time` | host UTC seconds and nanoseconds; `CELL_EFAULT` for null or unmapped pointers |
 | 147 | `sys_time_get_timebase_frequency` | returns 79,800,000 |
 | 149 | `sys_time_get_system_time` | microseconds since start |
 | 348, 349 | `sys_memory_allocate`, `sys_memory_free` | 64 KiB-aligned user heap at `0x2000_0000` (64 MiB); free removes the record only |
@@ -164,14 +164,20 @@ or compressed SELF payloads, `ET_DYN`/PRX modules, non-executable
   vertex and 7004 fragment: 32-byte header, profile domain header, RSX/NV47
   microcode) and translates a documented opcode subset to GLSL 330 text:
   vertex vector/scalar arithmetic, dot products, compares, min/max/frac/floor
-  and basic scalar ops; fragment arithmetic, dot products, compares, LRP,
-  RCP/RSQ/EX2/LG2, SIN/COS, DIV, swizzles, negate, abs, write masks, scale,
-  saturate, precision clamps and inline 4-lane constants. Texture fetches
-  (TEX/TXP/TXD/TXB/TXL), KIL, packs/unpacks, derivatives, flow control, fp16
-  registers, condition-code registers, indexed constant reads, vertex
-  branches/calls and other unsupported opcodes fail loudly with the opcode
-  name and instruction index. The translator emits GLSL text only; it does
-  not compile or draw with it.
+  and basic scalar ops; all 22 outputs `o[0..21]` start as `vec4(0, 0, 0, 1)`;
+  fragment arithmetic, dot products, compares, LRP, RCP/RSQ/EX2/LG2, SIN/COS,
+  DIV, swizzles, negate, abs, write masks, scale, saturate, precision clamps
+  and inline 4-lane constants. Destination precision clamps and source
+  precision modifiers use GLSL helpers that mirror RPCS3's
+  FragmentProgramDecompiler (`_pb_precision_clamp`, `_pb_f16_quantize`,
+  `_pb_f16_32_clamp`); MIN, MAX, FRC, LG2, COS and SIN are exempt from the
+  destination clamp, like RPCS3. Texture fetches (TEX/TXP/TXD/TXB/TXL), KIL,
+  a non-zero pixel-kill header flag, depth replacement (`depth_replace`),
+  packs/unpacks, derivatives, flow control, fp16 registers, condition-code
+  registers (including any vertex `cond_update`), indexed constant reads,
+  vertex branches/calls and other unsupported opcodes fail loudly with the
+  opcode name and instruction index. The translator emits GLSL text only;
+  it does not compile or draw with it.
 - `shaders.rs`: `precompile(iso, cache_dir)` scans `EBOOT.BIN` (up to 64 MiB)
   and loose `.vpo .fpo .cgb .sprx .self .elf .bin` files (up to 16 MiB each)
   for CgBinaryProgram profile magic, translates every shader found and writes

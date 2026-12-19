@@ -16,18 +16,29 @@
 //! MAX, SLT, SGE, FRC, FLR, SEQ, SFL, SGT, SLE, SNE, STR, SSG (vector) and
 //! NOP, MOV, RCP, RCC, RSQ, EXP, LOG, LG2, EX2, SIN, COS (scalar), with
 //! swizzles, negate, abs, write masks, saturate and static constants < 468.
-//! Not supported: ARL, TXL, LIT, branches/calls/stack ops, relative constant
-//! addressing (`index_const`), condition-code registers (cond_test_enable
-//! with cond != 7, or cond_update writes), and source register type 0.
+//! Outputs are the 22 registers `o[0..21]`; each is initialized to
+//! `vec4(0, 0, 0, 1)` before the program runs (like RPCS3). Not supported:
+//! ARL, TXL, LIT, branches/calls/stack ops, relative constant addressing
+//! (`index_const`), condition-code registers (`cond_test_enable` with
+//! `cond != 7`, or any instruction with `cond_update`), and source register
+//! type 0.
 //!
 //! Fragment program subset: NOP, MOV, MUL, ADD, MAD, DP3, DP4, DST, MIN, MAX,
 //! SLT, SGE, SLE, SGT, SNE, SEQ, FRC, FLR, RCP, RSQ, EX2, LG2, LRP, STR, SFL,
 //! COS, SIN, DP2, DIV with swizzles, negate, abs, write masks, scale, saturate,
-//! precision clamps and inline 4-lane constants. Not supported: texture
-//! fetches (TEX/TXP/TXD/TXB/TXL), KIL, packs/unpacks, derivatives, flow
-//! control (IF/LOOP/REP/BRK/CAL/RET), fp16 registers, condition-code registers,
-//! partial `exec_if` predication, indexed attribute reads and perspective-
-//! corrected texture coordinates.
+//! precision clamps and inline 4-lane constants. Destination precision clamps
+//! and source precision modifiers use GLSL helpers that mirror RPCS3's
+//! FragmentProgramDecompiler: `_pb_precision_clamp` flushes NaNs, -0 and
+//! denormals to +0 before clamping (FIXED12 -2..2, FIXED9 -1..1, SATURATE
+//! 0..1), `_pb_f16_quantize` is the HALF source modifier, and
+//! `_pb_f16_32_clamp` is the HALF destination clamp (flushes denormals and
+//! maps |x| >= 65536 to signed infinity). MIN, MAX, FRC, LG2, COS and SIN
+//! are exempt from the destination clamp, like RPCS3. Not supported: texture
+//! fetches (TEX/TXP/TXD/TXB/TXL), KIL (or a non-zero pixel-kill header flag),
+//! depth replacement (non-zero depth_replace), packs/unpacks, derivatives,
+//! flow control (IF/LOOP/REP/BRK/CAL/RET), fp16 registers, condition-code
+//! registers, partial `exec_if` predication, indexed attribute reads and
+//! perspective-corrected texture coordinates.
 //!
 //! Simplifications (documented so the host renderer knows): fragment input
 //! COL0/COL1 are clamped to [0, 1] on read, other inputs are passed through;
@@ -42,7 +53,7 @@ pub const CG_PROFILE_VERTEX: u32 = 7003;
 pub const CG_PROFILE_FRAGMENT: u32 = 7004;
 /// Vertex program constants c[0..468] exist; higher static indices read as 0.
 pub const VP_MAX_CONSTANTS: u16 = 468;
-/// Vertex program output registers o[0..22].
+/// Number of vertex program output registers (o[0]..o[21]).
 pub const VP_MAX_OUTPUTS: usize = 22;
 /// Fragment program f32 registers R0-R47.
 pub const FP_MAX_REGISTERS: usize = 48;
@@ -175,12 +186,89 @@ fn glsl_f32(v: f32) -> String {
     }
 }
 
-fn clamp_prec(expr: String, prec: u8) -> String {
+/// GLSL helper functions emitted on demand for fragment precision handling.
+/// The bodies mirror RPCS3's FragmentProgramDecompiler GLSL (non-native fp16)
+/// functions so the translated shader keeps the RSX clamp behavior.
+#[derive(Default)]
+struct FpHelpers {
+    precision_clamp: bool,
+    f16_quantize: bool,
+    f16_32_clamp: bool,
+}
+
+impl FpHelpers {
+    fn defs(&self) -> String {
+        let mut s = String::new();
+        if self.precision_clamp {
+            s.push_str(concat!(
+                "vec4 _pb_precision_clamp(vec4 x, float lo, float hi) {\n",
+                "    uvec4 m = floatBitsToUint(x) & 0x7fffffffu;\n",
+                "    vec4 v = mix(x, vec4(0.0), greaterThan(m - 0x00800000u, uvec4(0x7f000000u)));\n",
+                "    return clamp(v, lo, hi);\n",
+                "}\n",
+            ));
+        }
+        if self.f16_quantize {
+            s.push_str(concat!(
+                "vec4 _pb_f16_quantize(vec4 val) {\n",
+                "    uvec4 raw = floatBitsToUint(val);\n",
+                "    vec4 normal = uintBitsToFloat(raw & 0xffffe000u);\n",
+                "    vec4 truncated = trunc(normal * 16777216.0) * (1.0 / 16777216.0);\n",
+                "    vec4 inf4 = val * 1e35;\n",
+                "    bvec4 ovf = greaterThanEqual(raw & 0x7fffffffu, uvec4(0x47800000u));\n",
+                "    return mix(truncated, inf4, ovf);\n",
+                "}\n",
+            ));
+        }
+        if self.f16_32_clamp {
+            s.push_str(concat!(
+                "vec4 _pb_f16_32_clamp(vec4 val) {\n",
+                "    uvec4 raw = floatBitsToUint(val);\n",
+                "    vec4 flushed = mix(val, vec4(0.0), equal(raw & 0x7f800000u, uvec4(0u)));\n",
+                "    bvec4 ovf = greaterThanEqual(abs(val), vec4(65536.0));\n",
+                "    vec4 inf4 = val * 1e35;\n",
+                "    return mix(flushed, inf4, ovf);\n",
+                "}\n",
+            ));
+        }
+        s
+    }
+}
+
+/// Apply a source precision modifier (1 HALF, 2 FIXED12, 3 FIXED9).
+fn fp_source_clamp(expr: String, pm: u8, helpers: &mut FpHelpers) -> String {
+    match pm {
+        1 => {
+            helpers.f16_quantize = true;
+            format!("_pb_f16_quantize({expr})")
+        }
+        2 => {
+            helpers.precision_clamp = true;
+            format!("_pb_precision_clamp({expr}, -2.0, 2.0)")
+        }
+        3 => {
+            helpers.precision_clamp = true;
+            format!("_pb_precision_clamp({expr}, -1.0, 1.0)")
+        }
+        _ => expr,
+    }
+}
+
+/// Apply the destination precision clamp (1 HALF, 2 FIXED12, 3 FIXED9).
+fn fp_dest_clamp(expr: String, prec: u8, helpers: &mut FpHelpers) -> String {
     match prec {
-        1 => format!("clamp({expr}, vec4(-65504.0), vec4(65504.0))"),
-        2 => format!("clamp({expr}, vec4(-2.0), vec4(2.0))"),
-        3 => format!("clamp({expr}, vec4(-1.0), vec4(1.0))"),
-        4 => format!("clamp({expr}, vec4(0.0), vec4(1.0))"),
+        1 => {
+            helpers.f16_32_clamp = true;
+            format!("_pb_f16_32_clamp({expr})")
+        }
+        2 => {
+            helpers.precision_clamp = true;
+            format!("_pb_precision_clamp({expr}, -2.0, 2.0)")
+        }
+        3 => {
+            helpers.precision_clamp = true;
+            format!("_pb_precision_clamp({expr}, -1.0, 1.0)")
+        }
         _ => expr,
     }
 }
@@ -489,12 +577,6 @@ impl<'a> VpEmitter<'a> {
                 format!("r{}", s.tmp)
             }
             2 => {
-                if ins.input_src >= 16 {
-                    return Err(Error::Unsupported(format!(
-                        "vertex program instruction {}: input attribute {} is out of range (0..15)",
-                        ins.index, ins.input_src
-                    )));
-                }
                 self.used_inputs.insert(ins.input_src);
                 format!("v{}", ins.input_src)
             }
@@ -668,15 +750,15 @@ impl<'a> VpEmitter<'a> {
                     ins.index, ins.cond
                 )));
             }
+            if ins.cond_update {
+                return Err(Error::Unsupported(format!(
+                    "vertex program instruction {}: condition-code register update (cond_update) is not supported",
+                    ins.index
+                )));
+            }
             let vec_ops = self.emit_op(ins, false)?;
             let sca_ops = self.emit_op(ins, true)?;
             if vec_ops.is_empty() && sca_ops.is_empty() {
-                if ins.cond_update {
-                    return Err(Error::Unsupported(format!(
-                        "vertex program instruction {}: condition-code register update is not supported",
-                        ins.index
-                    )));
-                }
                 continue;
             }
             let assign = |dest: &str, mask: u8, expr: &str| {
@@ -741,6 +823,11 @@ fn translate_vertex(shader: &CgShader) -> Result<TranslatedShader> {
         out.push_str(&format!("out vec4 o[{VP_MAX_OUTPUTS}];\n"));
     }
     out.push_str("void main() {\n");
+    if !em.used_outputs.is_empty() {
+        for k in 0..VP_MAX_OUTPUTS {
+            out.push_str(&format!("    o[{k}] = vec4(0.0, 0.0, 0.0, 1.0);\n"));
+        }
+    }
     for t in &em.used_temps {
         out.push_str(&format!("    vec4 r{t} = vec4(0.0);\n"));
     }
@@ -912,6 +999,7 @@ fn render_fp_src(
     ins: &FpInstr,
     n: usize,
     used_inputs: &mut BTreeSet<u8>,
+    helpers: &mut FpHelpers,
 ) -> Result<String> {
     let s = ins.src[n];
     let mut expr = match s.reg_type {
@@ -970,13 +1058,14 @@ fn render_fp_src(
     expr.push_str(&swizzle_suffix(s.swz));
     let pm = ins.prec_mod[n];
     if pm == 4 {
-        expr = format!("clamp({expr}, 0.0, 1.0)");
+        helpers.precision_clamp = true;
+        expr = format!("_pb_precision_clamp({expr}, 0.0, 1.0)");
     }
     if s.abs {
         expr = format!("abs({expr})");
     }
     if pm != 0 && pm != 4 {
-        expr = clamp_prec(expr, pm);
+        expr = fp_source_clamp(expr, pm, helpers);
     }
     if s.neg {
         expr = format!("-{expr}");
@@ -1019,9 +1108,10 @@ fn fp_expr(op: u8, s0: &str, s1: &str, s2: &str) -> Option<String> {
 }
 
 /// Opcodes whose destination result is exempt from the precision clamp
-/// (RPCS3's FragmentProgramDecompiler `SetDst` switch).
+/// (RPCS3's FragmentProgramDecompiler `SetDst` switch: MIN, MAX, FRC, LG2,
+/// COS and SIN among the supported opcodes).
 fn fp_prec_exempt(op: u8) -> bool {
-    matches!(op, 16 | 17 | 29)
+    matches!(op, 8 | 9 | 16 | 29 | 34 | 35)
 }
 
 /// Number of source operands an opcode reads, or `None` if unsupported.
@@ -1040,10 +1130,23 @@ fn translate_fragment(shader: &CgShader) -> Result<TranslatedShader> {
             "fragment program exports color from H0; fp16 (half) registers are not supported".into(),
         ));
     }
+    if shader.depth_replace != 0 {
+        return Err(Error::Unsupported(format!(
+            "fragment program sets depth_replace={}; depth output (R1.z to gl_FragDepth) is not supported",
+            shader.depth_replace
+        )));
+    }
+    if shader.pixel_kill != 0 {
+        return Err(Error::Unsupported(format!(
+            "fragment program pixel-kill header flag is {:#x}; KIL is not supported",
+            shader.pixel_kill
+        )));
+    }
     let instrs = parse_fp_instructions(shader)?;
     let mut used_inputs: BTreeSet<u8> = BTreeSet::new();
     let mut used_regs: BTreeSet<u8> = BTreeSet::new();
     let mut lines: Vec<String> = Vec::new();
+    let mut helpers = FpHelpers::default();
     for ins in &instrs {
         if ins.opcode == 0 {
             continue; // NOP
@@ -1088,7 +1191,7 @@ fn translate_fragment(shader: &CgShader) -> Result<TranslatedShader> {
         }
         let mut args = ["vec4(0.0)".to_string(), "vec4(0.0)".to_string(), "vec4(0.0)".to_string()];
         for (n, slot) in args.iter_mut().enumerate().take(arity) {
-            *slot = render_fp_src(ins, n, &mut used_inputs)?;
+            *slot = render_fp_src(ins, n, &mut used_inputs, &mut helpers)?;
         }
         let mut expr = fp_expr(ins.opcode, &args[0], &args[1], &args[2]).ok_or_else(|| {
             Error::Unsupported(format!(
@@ -1116,9 +1219,10 @@ fn translate_fragment(shader: &CgShader) -> Result<TranslatedShader> {
             expr = format!("({expr} {op} {factor})");
         }
         if ins.saturate {
-            expr = format!("clamp({expr}, vec4(0.0), vec4(1.0))");
-        } else if ins.prec != 0 && ins.prec != 5 && !fp_prec_exempt(ins.opcode) {
-            expr = clamp_prec(expr, ins.prec);
+            helpers.precision_clamp = true;
+            expr = format!("_pb_precision_clamp({expr}, 0.0, 1.0)");
+        } else if ins.prec != 0 && !fp_prec_exempt(ins.opcode) {
+            expr = fp_dest_clamp(expr, ins.prec, &mut helpers);
         }
         if ins.no_dest {
             continue; // result discarded; condition codes are rejected above
@@ -1156,6 +1260,10 @@ fn translate_fragment(shader: &CgShader) -> Result<TranslatedShader> {
         shader.depth_replace,
         shader.pixel_kill
     ));
+    let helper_defs = helpers.defs();
+    if !helper_defs.is_empty() {
+        out.push_str(&helper_defs);
+    }
     for i in &used_inputs {
         out.push_str(&format!("in vec4 v{};\n", FP_INPUT_NAMES[*i as usize]));
     }
@@ -1413,6 +1521,11 @@ mod tests {
         assert!(t.glsl.contains("vec4 r2 = vec4(0.0);"), "{}", t.glsl);
         assert!(t.glsl.contains("    o[1] = r0;"), "{}", t.glsl);
         assert!(t.glsl.contains("    r2 = r0;"), "{}", t.glsl);
+        // All 22 outputs are initialized to (0, 0, 0, 1) before the program.
+        let init0 = t.glsl.find("    o[0] = vec4(0.0, 0.0, 0.0, 1.0);").expect(&t.glsl);
+        let init21 = t.glsl.find("    o[21] = vec4(0.0, 0.0, 0.0, 1.0);").expect(&t.glsl);
+        let write = t.glsl.find("    o[1] = r0;").expect(&t.glsl);
+        assert!(init0 < init21 && init21 < write, "{}", t.glsl);
     }
 
     #[test]
@@ -1670,7 +1783,7 @@ mod tests {
         assert!(t.glsl.contains("in vec4 vCOL0;"), "{}", t.glsl);
         assert!(
             t.glsl.contains(
-                "    r5.xy = clamp(((clamp(vCOL0, 0.0, 1.0) + -r4.zwww) * 2.0), vec4(0.0), vec4(1.0)).xy;"
+                "    r5.xy = _pb_precision_clamp(((clamp(vCOL0, 0.0, 1.0) + -r4.zwww) * 2.0), 0.0, 1.0).xy;"
             ),
             "{}",
             t.glsl
@@ -1847,5 +1960,96 @@ mod tests {
         ));
         let err = fp_shader(&ucode, 1, false).translate().unwrap_err().to_string();
         assert!(err.contains("without an end flag"), "{err}");
+    }
+
+    #[test]
+    fn vertex_cond_update_is_rejected_even_with_a_destination() {
+        let shader = vp_shader(&[Vp {
+            vec_op: 1,
+            dst: 0,
+            cond_update: true,
+            src: [vp_desc(1, 0, xyzw(), false), 0, 0],
+            end: true,
+            ..Default::default()
+        }]);
+        let err = shader.translate().unwrap_err().to_string();
+        assert!(err.contains("cond_update"), "{err}");
+        assert!(err.contains("instruction 0"), "{err}");
+    }
+
+    #[test]
+    fn fragment_depth_replace_and_pixel_kill_flags_are_rejected() {
+        let nop = fp_instr(fp_dst(true, 0, 0, 0xf), 0, 0, 0);
+        // cg_blob layout: byte 52 = depthReplace, byte 53 = pixelKill.
+        let mut blob = cg_blob(7004, 1, 8, false, &nop);
+        blob[52] = 1;
+        let shader = parse_cg_binary(&blob).unwrap();
+        assert_eq!(shader.depth_replace, 1);
+        let err = shader.translate().unwrap_err().to_string();
+        assert!(err.contains("depth_replace"), "{err}");
+        assert!(err.contains("not supported"), "{err}");
+
+        let mut blob = cg_blob(7004, 1, 8, false, &nop);
+        blob[53] = 1;
+        let shader = parse_cg_binary(&blob).unwrap();
+        assert_eq!(shader.pixel_kill, 1);
+        let err = shader.translate().unwrap_err().to_string();
+        assert!(err.contains("pixel-kill"), "{err}");
+        assert!(err.contains("KIL"), "{err}");
+    }
+
+    #[test]
+    fn fragment_precision_clamps_follow_rpcs3_exemptions_and_helpers() {
+        // FLR with destination prec = 1 (HALF) is clamped with _pb_f16_32_clamp.
+        let mut ucode = Vec::new();
+        ucode.extend_from_slice(&fp_instr(
+            fp_dst(true, 17, 5, 0xf) | (1 << 22),
+            fp_src0(0, 1, xyzw(), false, 7),
+            fp_src(0, 0, xyzw(), false),
+            fp_src(0, 0, xyzw(), false),
+        ));
+        let t = fp_shader(&ucode, 1, false).translate().unwrap();
+        assert!(t.glsl.contains("vec4 _pb_f16_32_clamp(vec4 val) {"), "{}", t.glsl);
+        assert!(t.glsl.contains("    r5 = _pb_f16_32_clamp(floor(r1));"), "{}", t.glsl);
+
+        // MAX with destination prec = 1 (HALF) is exempt from the clamp.
+        let mut ucode = Vec::new();
+        ucode.extend_from_slice(&fp_instr(
+            fp_dst(true, 9, 3, 0xf) | (1 << 22),
+            fp_src0(0, 1, xyzw(), false, 7),
+            fp_src(0, 2, xyzw(), false),
+            fp_src(0, 0, xyzw(), false),
+        ));
+        let t = fp_shader(&ucode, 1, false).translate().unwrap();
+        assert!(t.glsl.contains("    r3 = max(r1, r2);"), "{}", t.glsl);
+        assert!(!t.glsl.contains("_pb_f16_32_clamp"), "{}", t.glsl);
+
+        // FIXED12 destination prec = 2 uses _pb_precision_clamp(-2, 2).
+        let mut ucode = Vec::new();
+        ucode.extend_from_slice(&fp_instr(
+            fp_dst(true, 1, 3, 0xf) | (2 << 22),
+            fp_src0(0, 1, xyzw(), false, 7),
+            fp_src(0, 0, xyzw(), false),
+            fp_src(0, 0, xyzw(), false),
+        ));
+        let t = fp_shader(&ucode, 1, false).translate().unwrap();
+        assert!(
+            t.glsl.contains("vec4 _pb_precision_clamp(vec4 x, float lo, float hi) {"),
+            "{}",
+            t.glsl
+        );
+        assert!(t.glsl.contains("    r3 = _pb_precision_clamp(r1, -2.0, 2.0);"), "{}", t.glsl);
+
+        // HALF source modifier (prec_mod[0] = 1) uses _pb_f16_quantize.
+        let mut ucode = Vec::new();
+        ucode.extend_from_slice(&fp_instr(
+            fp_dst(true, 1, 3, 0xf),
+            fp_src0(0, 1, xyzw(), false, 7),
+            fp_src(0, 0, xyzw(), false) | (1 << 19),
+            fp_src(0, 0, xyzw(), false),
+        ));
+        let t = fp_shader(&ucode, 1, false).translate().unwrap();
+        assert!(t.glsl.contains("vec4 _pb_f16_quantize(vec4 val) {"), "{}", t.glsl);
+        assert!(t.glsl.contains("    r3 = _pb_f16_quantize(r1);"), "{}", t.glsl);
     }
 }
