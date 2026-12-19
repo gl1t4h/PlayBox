@@ -2,12 +2,12 @@
 //!
 //! This is the PS3 port's equivalent of TomBox's "run the title" path. It
 //! walks the boot chain that can be verified without emulation:
-//! disc image -> PS3_DISC.SFB -> PARAM.SFO -> RAGE packages -> EBOOT.BIN ->
-//! execution backend. Every step reports what was observed; each missing
-//! platform layer is named explicitly. It never claims a game can run when the
-//! required CPU/GPU layer does not exist.
+//! disc image -> PS3_DISC.SFB -> PARAM.SFO -> disc encryption -> RAGE
+//! packages -> EBOOT.BIN -> execution backend. Every step reports what was
+//! observed; each missing platform layer is named explicitly. It never claims
+//! a game can run when the required CPU/GPU layer does not exist.
 
-use crate::disc::DiscImage;
+use crate::disc::{DiscImage, DiscRegions, SECTOR};
 use crate::elf::{ElfFile, ET_DYN};
 use crate::self_file::SelfFile;
 use crate::sfo::ParamSfo;
@@ -58,6 +58,33 @@ fn hex_prefix(b: &[u8], n: usize) -> String {
         .map(|x| format!("{x:02x}"))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn sector_ranges(ranges: &[(u64, u64)]) -> String {
+    ranges
+        .iter()
+        .map(|&(start, end)| format!("{start:#x}..{end:#x}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn file_first_sector(disc: &mut DiscImage, path: &str) -> Option<u64> {
+    disc.stat(path)
+        .ok()
+        .and_then(|info| info.extents.first().map(|e| e.sector))
+}
+
+/// Explain an unreadable file whose first sector is in an encrypted region
+/// listed in sector 0 of the image.
+fn encrypted_file_note(regions: Option<&DiscRegions>, sector: u64) -> Option<String> {
+    let regions = regions?;
+    if !regions.is_encrypted(sector) {
+        return None;
+    }
+    Some(format!(
+        "the file starts at sector {sector:#x}, inside the encrypted sector range(s) [{}] listed in sector 0: this is encrypted retail disc data, not a plaintext header. Decryption needs the per-disc key and is out of scope (CLAUDE.md rule 4)",
+        sector_ranges(&regions.encrypted_ranges())
+    ))
 }
 
 pub fn preflight(path: &Path) -> BootReport {
@@ -143,6 +170,29 @@ pub fn preflight(path: &Path) -> BootReport {
         ),
     }
 
+    // PS3 disc encryption region table (sector 0).
+    let total_sectors = disc.image_size() / SECTOR;
+    let regions = disc
+        .read_raw_sector(0)
+        .ok()
+        .and_then(|sector0| DiscRegions::parse(&sector0, total_sectors).ok());
+    match &regions {
+        Some(r) => report.push(
+            "disc encryption",
+            StepStatus::Ok,
+            format!(
+                "sector 0 region table: encrypted sectors [{}], unencrypted sectors [{}]; the per-disc key is not in the image and decryption is out of scope (CLAUDE.md rule 4)",
+                sector_ranges(&r.encrypted_ranges()),
+                sector_ranges(&r.unencrypted_ranges())
+            ),
+        ),
+        None => report.push(
+            "disc encryption",
+            StepStatus::Skipped,
+            "sector 0 has no PS3 disc region table (plain, decrypted or synthetic image)",
+        ),
+    }
+
     // RAGE packages anywhere under PS3_GAME/USRDIR (top-level and nested).
     const USRDIR_PREFIX: &str = "PS3_GAME/USRDIR/";
     match disc.walk(32) {
@@ -194,14 +244,30 @@ pub fn preflight(path: &Path) -> BootReport {
                         format!("{} package(s), all have an RPF header", rpfs.len()),
                     );
                 } else {
+                    let all_encrypted = regions.as_ref().filter(|r| {
+                        rpfs.iter().all(|(p, _, _)| {
+                            file_first_sector(&mut disc, p)
+                                .map(|s| r.is_encrypted(s))
+                                .unwrap_or(false)
+                        })
+                    });
+                    let note = match all_encrypted {
+                        Some(r) => format!(
+                            "; all {} package(s) start in the encrypted sector range(s) [{}] listed in sector 0: their contents are encrypted retail disc data, so no plaintext RPF header can exist without decryption (out of scope: CLAUDE.md rule 4)",
+                            rpfs.len(),
+                            sector_ranges(&r.encrypted_ranges())
+                        ),
+                        None => String::new(),
+                    };
                     report.push(
                         "RAGE packages",
                         StepStatus::Failed,
                         format!(
-                            "{} package(s) under PS3_GAME/USRDIR; {good} with a valid RPF header; {} without: {}",
+                            "{} package(s) under PS3_GAME/USRDIR; {good} with a valid RPF header; {} without: {}{}",
                             rpfs.len(),
                             bad.len(),
-                            bad.join("; ")
+                            bad.join("; "),
+                            note
                         ),
                     );
                 }
@@ -304,14 +370,20 @@ pub fn preflight(path: &Path) -> BootReport {
                     }
                 } else {
                     let ent = entropy(&prefix);
+                    let sector = file_first_sector(&mut disc, eboot_path);
+                    let note = match sector.and_then(|s| encrypted_file_note(regions.as_ref(), s)) {
+                        Some(n) => format!("; {n}"),
+                        None => "; no plaintext SELF/ELF header: the data is encrypted or not a PS3 executable".to_string(),
+                    };
                     report.push(
                         "EBOOT.BIN",
                         StepStatus::Failed,
                         format!(
-                            "not a PS3 SELF or ELF executable: {} bytes, first bytes [{}], entropy {:.4} bits/byte (high-entropy filler or encrypted data)",
+                            "not a PS3 SELF or ELF executable: {} bytes, first bytes [{}], entropy {:.4} bits/byte{}",
                             size,
                             hex_prefix(&prefix, 16),
-                            ent
+                            ent,
+                            note
                         ),
                     );
                 }
@@ -358,5 +430,25 @@ mod tests {
         assert!(!r.ok());
         assert_eq!(r.steps.len(), 1);
         assert_eq!(r.steps[0].status, StepStatus::Failed);
+    }
+
+    #[test]
+    fn encrypted_file_note_names_the_range_for_game_payload_sectors() {
+        let mut sec0 = vec![0u8; 2048];
+        sec0[0..4].copy_from_slice(&2u32.to_be_bytes());
+        sec0[12..16].copy_from_slice(&0x69fu32.to_be_bytes());
+        sec0[16..20].copy_from_slice(&0x521840u32.to_be_bytes());
+        sec0[20..24].copy_from_slice(&0x54185fu32.to_be_bytes());
+        let r = DiscRegions::parse(&sec0, 5_511_264).unwrap();
+
+        let note = encrypted_file_note(Some(&r), 0x517cba).unwrap();
+        assert!(note.contains("sector 0x517cba"), "{note}");
+        assert!(note.contains("0x69f..0x521840"), "{note}");
+        assert!(note.contains("encrypted retail disc data"), "{note}");
+        assert!(note.contains("out of scope"), "{note}");
+
+        // The update region and a missing table give no encryption note.
+        assert!(encrypted_file_note(Some(&r), 0x521840).is_none());
+        assert!(encrypted_file_note(None, 0x517cba).is_none());
     }
 }

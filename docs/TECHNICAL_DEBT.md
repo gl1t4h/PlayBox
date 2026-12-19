@@ -21,7 +21,8 @@ Honest ledger for the PS3 port. Updated continuously.
 - **SELF payload decryption / decompression**: out of scope for decryption;
   zlib decompression of plaintext compressed segments is not implemented.
 - **RAGE RPF2/RPF3 package parsing**: not started. The test disc's `.rpf`
-  files are filler, so a parser cannot be validated against it.
+  files start in the encrypted disc sector range (decryption out of scope), so
+  a parser cannot be validated against it.
 - **Audio, input, save data, networking**: not started.
 
 ## Parser limits and assumptions
@@ -159,7 +160,8 @@ Honest ledger for the PS3 port. Updated continuously.
   output and exit code, plaintext SELF, memory allocate/free, zero-size
   allocation error, unknown syscall error, step limit, non-executable
   EBOOT.BIN). Not yet tested with a real PS3 executable: the test disc's
-  `EBOOT.BIN` is filler.
+  `EBOOT.BIN` is inside the encrypted disc sector range (decryption out of
+  scope), so no readable real executable is available.
 
 ### RSX shader translation (`rsx.rs`) and precompilation (`shaders.rs`)
 
@@ -213,11 +215,18 @@ Honest ledger for the PS3 port. Updated continuously.
 
 ### Boot preflight (`boot.rs`)
 
-- Checks `PS3_DISC.SFB`, `PARAM.SFO`, `.rpf` headers anywhere under
-  `PS3_GAME/USRDIR` (recursive walk; 38 packages on the test disc), `EBOOT.BIN`
-  and the execution backend.
-- RPF header check only tests the `RPF` + digit magic; it does not parse the
-  archive.
+- Checks `PS3_DISC.SFB`, `PARAM.SFO`, the sector 0 disc encryption region
+  table, `.rpf` headers anywhere under `PS3_GAME/USRDIR` (recursive walk; 38
+  packages on the test disc), `EBOOT.BIN` and the execution backend.
+- `DiscRegions` (`disc.rs`) parses the sector 0 region table (big-endian
+  unencrypted region count at offset 0, boundaries at offsets 12, 16, 20 ...)
+  and the preflight reports a `disc encryption` step with the encrypted and
+  unencrypted sector ranges. When a `.rpf` package or `EBOOT.BIN` starts in an
+  encrypted range, the failure message names the range. Diagnostic only:
+  nothing is decrypted.
+- RPF header check only tests for a plaintext `RPF` + digit magic at the start
+  of the file; it does not parse the archive. An encrypted retail package
+  fails this check and the message says it is encrypted.
 - The "execution backend" step is Ok for a plain ELF or plaintext SELF
   `ET_EXEC` and fails for `ET_DYN`/PRX modules or unreadable executables. It
   does not check PRX/NID imports: a real title still stops at its first
@@ -231,7 +240,7 @@ Honest ledger for the PS3 port. Updated continuously.
 - "Compile Shaders Now" and "compile shaders on launch" call
   `tombox_ps3::shaders::precompile` with `%LOCALAPPDATA%\PlayBox\shader-cache`
   and log the found/compiled counts, cache files and manifest. A disc with no
-  CgBinaryProgram shader (like the filler test disc), `.rpf`-only shaders or
+  CgBinaryProgram shader (like the encrypted test disc), `.rpf`-only shaders or
   any untranslatable shader fails loudly; with "compile shaders on launch" on,
   a failed shader step stops the launch.
 - "Launch Game" runs `tombox_ps3::boot::preflight` and shows its steps and
@@ -278,13 +287,22 @@ Honest ledger for the PS3 port. Updated continuously.
 
 ## Test disc caveat
 
-The provided GTA IV PS3 ISO has valid metadata (`PARAM.SFO`, `PS3_DISC.SFB`,
-PNG/AT3/PUP headers) but its executable and package payloads (`EBOOT.BIN` and
-all 38 `.rpf` files, 3 top-level plus 35 under `ps3/audio/sfx/`) are
-high-entropy filler with no SELF, ELF or RPF magic. The SELF/ELF/RPF paths
-therefore have only synthetic-fixture coverage, not real-game coverage. The
-PPE interpreter is tested with the hand-built fixture
-`crates/tombox-ps3/tests/fixtures/ppc64-sum.elf`, not with real PS3 game code.
+The provided GTA IV PS3 ISO is a retail disc dump (same size, title data and
+file tree as Redump BLUS30127 v01.01). Its metadata (`PARAM.SFO`,
+`PS3_DISC.SFB`, PNG/AT3/PUP headers) is plaintext and valid, but its game data
+is in the disc's encrypted sector range: the sector 0 region table lists
+sectors `0x69f..0x521840` as encrypted, and `EBOOT.BIN` (sector `0x517cba`),
+all 38 `.rpf` files (3 top-level plus 35 under `ps3/audio/sfx/`) and the
+`.img`/`.bik` files start in that range. Their data is high-entropy and has no
+plaintext SELF, ELF or RPF header. Retail `EBOOT.BIN` is also a SELF container
+with encrypted segments, and PS3 RPF payloads are RAGE-encrypted. The disc key
+is not in the image, and decryption is out of scope (no console-security
+circumvention or package decryption). The SELF/ELF/RPF paths therefore have
+only synthetic-fixture coverage, not real-game coverage; GTA IV cannot run
+from this image under the project rules, and the port also lacks SPU, PRX/NID
+and RSX GPU emulation. The PPE interpreter is tested with the hand-built
+fixture `crates/tombox-ps3/tests/fixtures/ppc64-sum.elf`, not with real PS3
+game code.
 
 ## Legacy Xbox code
 

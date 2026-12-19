@@ -184,6 +184,114 @@ pub struct FileInfo {
     pub extents: Vec<Extent>,
 }
 
+/// PS3 Blu-ray disc encryption region table from sector 0.
+///
+/// Sector 0 starts with a big-endian `u32` count of unencrypted regions,
+/// two zero `u32` words, then `2 * count - 1` big-endian `u32` sector
+/// boundaries at offset 12, 16, 20 ... Regions alternate: unencrypted
+/// `[0, b0)`, encrypted `[b0, b1)`, unencrypted `[b1, b2)`, and so on. The
+/// final boundary is the last sector index of the image (inclusive), as in the
+/// documented layout (psdevwiki "Bluray disc"). Retail PS3 discs keep the
+/// game data in the encrypted regions; the per-disc key is not in the image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscRegions {
+    bounds: Vec<u64>,
+}
+
+impl DiscRegions {
+    /// Parse sector 0 of an image with `total_sectors` 2048-byte sectors.
+    /// Fails when sector 0 does not hold a table that fits the image (plain,
+    /// decrypted and synthetic images normally have zeros there).
+    pub fn parse(sector0: &[u8], total_sectors: u64) -> Result<Self> {
+        if total_sectors < 2 {
+            return Err(Error::Format(format!(
+                "disc image has {total_sectors} sector(s): too small for a region table"
+            )));
+        }
+        let count = be32(sector0, 0)? as usize;
+        if count == 0 || count > 16 {
+            return Err(Error::Format(format!(
+                "sector 0 has no PS3 disc region table (unencrypted region count {count})"
+            )));
+        }
+        let n_bounds = 2 * count - 1;
+        let need = 12 + n_bounds * 4;
+        if sector0.len() < need {
+            return Err(Error::Format(format!(
+                "sector 0 is {} bytes; {count} region(s) need {need} bytes",
+                sector0.len()
+            )));
+        }
+        let mut bounds = Vec::with_capacity(n_bounds);
+        let mut prev = 0u64;
+        for i in 0..n_bounds {
+            let b = u64::from(be32(sector0, 12 + i * 4)?);
+            if b <= prev {
+                return Err(Error::Format(format!(
+                    "sector 0 region boundary {b:#x} is not after the previous boundary {prev:#x}"
+                )));
+            }
+            if b >= total_sectors {
+                return Err(Error::Format(format!(
+                    "sector 0 region boundary {b:#x} is past the image ({total_sectors} sectors)"
+                )));
+            }
+            bounds.push(b);
+            prev = b;
+        }
+        let last = *bounds.last().unwrap();
+        if last + 1 != total_sectors {
+            return Err(Error::Format(format!(
+                "sector 0 region table ends at sector {last:#x}; image ends at sector {:#x}",
+                total_sectors - 1
+            )));
+        }
+        Ok(DiscRegions { bounds })
+    }
+
+    /// Encrypted sector ranges as `[start, end)` pairs.
+    pub fn encrypted_ranges(&self) -> Vec<(u64, u64)> {
+        let n = self.bounds.len();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while 2 * i + 1 < n {
+            out.push((self.bounds[2 * i], self.bounds[2 * i + 1]));
+            i += 1;
+        }
+        out
+    }
+
+    /// Unencrypted sector ranges as `[start, end)` pairs.
+    pub fn unencrypted_ranges(&self) -> Vec<(u64, u64)> {
+        let n = self.bounds.len();
+        let first_end = if n == 1 {
+            self.bounds[0] + 1
+        } else {
+            self.bounds[0]
+        };
+        let mut out = vec![(0, first_end)];
+        let mut j = 1;
+        while 2 * j - 1 < n {
+            let start = self.bounds[2 * j - 1];
+            let end = if 2 * j + 1 < n {
+                self.bounds[2 * j]
+            } else {
+                self.bounds[n - 1] + 1
+            };
+            out.push((start, end));
+            j += 1;
+        }
+        out
+    }
+
+    /// True when the sector lies in an encrypted region of the disc.
+    pub fn is_encrypted(&self, sector: u64) -> bool {
+        self.encrypted_ranges()
+            .iter()
+            .any(|&(start, end)| sector >= start && sector < end)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // UDF
 // ---------------------------------------------------------------------------
@@ -840,6 +948,11 @@ impl DiscImage {
         self.reader.size
     }
 
+    /// Read one raw 2048-byte sector from the image, without filesystem mapping.
+    pub fn read_raw_sector(&mut self, sector: u64) -> Result<Vec<u8>> {
+        self.reader.read_sector(sector)
+    }
+
     fn resolve_udf(&mut self, path: &str) -> Result<(u16, u32)> {
         let parts = path_parts(path)?;
         let udf = self
@@ -1313,5 +1426,73 @@ mod tests {
         let p = temp_image("udf-trunc", &img);
         assert!(DiscImage::open(&p).is_err());
         let _ = std::fs::remove_file(&p);
+    }
+
+    fn gta_iv_sector0() -> Vec<u8> {
+        let mut sec0 = vec![0u8; 2048];
+        sec0[0..4].copy_from_slice(&2u32.to_be_bytes());
+        sec0[12..16].copy_from_slice(&0x69fu32.to_be_bytes());
+        sec0[16..20].copy_from_slice(&0x521840u32.to_be_bytes());
+        sec0[20..24].copy_from_slice(&0x54185fu32.to_be_bytes());
+        sec0
+    }
+
+    #[test]
+    fn disc_region_table_matches_the_observed_gta_iv_layout() {
+        let r = DiscRegions::parse(&gta_iv_sector0(), 5_511_264).unwrap();
+        assert_eq!(r.encrypted_ranges(), vec![(0x69f, 0x521840)]);
+        assert_eq!(
+            r.unencrypted_ranges(),
+            vec![(0, 0x69f), (0x521840, 5_511_264)]
+        );
+        // PARAM.SFO is in the first unencrypted region; EBOOT.BIN, audio.rpf,
+        // common.rpf and ps3.rpf are in the encrypted region; the update PUP
+        // and the last sector are unencrypted again.
+        assert!(!r.is_encrypted(705));
+        assert!(r.is_encrypted(0x517cba));
+        assert!(r.is_encrypted(0x515710));
+        assert!(r.is_encrypted(0x515bef));
+        assert!(r.is_encrypted(0x519ff5));
+        assert!(!r.is_encrypted(0x521840));
+        assert!(!r.is_encrypted(5_511_263));
+    }
+
+    #[test]
+    fn disc_region_table_handles_three_unencrypted_regions() {
+        // psdevwiki "Bluray disc" example: count 3, five boundaries.
+        let mut sec0 = vec![0u8; 2048];
+        sec0[0..4].copy_from_slice(&3u32.to_be_bytes());
+        let bounds = [0x99fu64, 0xa26160, 0xba73ff, 0x11ddda0, 0x11fddbf];
+        for (i, b) in bounds.iter().enumerate() {
+            sec0[12 + i * 4..16 + i * 4].copy_from_slice(&(*b as u32).to_be_bytes());
+        }
+        let r = DiscRegions::parse(&sec0, 0x11fddc0).unwrap();
+        assert_eq!(
+            r.unencrypted_ranges(),
+            vec![(0, 0x99f), (0xa26160, 0xba73ff), (0x11ddda0, 0x11fddc0)]
+        );
+        assert_eq!(
+            r.encrypted_ranges(),
+            vec![(0x99f, 0xa26160), (0xba73ff, 0x11ddda0)]
+        );
+        assert!(r.is_encrypted(0x9a0));
+        assert!(!r.is_encrypted(0x99e));
+        assert!(!r.is_encrypted(0xa26160));
+        assert!(r.is_encrypted(0xba73ff));
+        assert!(!r.is_encrypted(0x11ddda0));
+    }
+
+    #[test]
+    fn disc_region_table_rejects_zero_and_malformed_tables() {
+        assert!(DiscRegions::parse(&vec![0u8; 2048], 5_511_264).is_err());
+        let sec0 = gta_iv_sector0();
+        // Table does not span the image.
+        assert!(DiscRegions::parse(&sec0, 5_511_263).is_err());
+        // Truncated table.
+        assert!(DiscRegions::parse(&sec0[..20], 5_511_264).is_err());
+        // Boundaries out of order.
+        let mut bad = sec0.clone();
+        bad[16..20].copy_from_slice(&0x600u32.to_be_bytes());
+        assert!(DiscRegions::parse(&bad, 5_511_264).is_err());
     }
 }

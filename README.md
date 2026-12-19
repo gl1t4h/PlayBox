@@ -31,11 +31,19 @@ The PS3 port is at the start of the work. What exists now:
 **The test disc cannot boot yet.** `ps3-boot` stops at two blockers on the
 provided GTA IV disc:
 
-1. `EBOOT.BIN` is not a PS3 SELF or ELF file. It is high-entropy filler
+1. `EBOOT.BIN` is not a plaintext PS3 SELF or ELF file. It is encrypted
+   retail disc data: sector 0 of the ISO lists the game-data sectors
+   `0x69f..0x521840` as encrypted, and `EBOOT.BIN` starts at sector `0x517cba`
    (entropy 7.9998 bits/byte, first bytes `5d 20 2f 86 ...`).
 2. All 38 `.rpf` packages (3 top-level: `audio.rpf`, `common.rpf`, `ps3.rpf`;
-   35 under `PS3_GAME/USRDIR/ps3/audio/sfx/`) do not start with an RPF header;
-   they are high-entropy filler too.
+   35 under `PS3_GAME/USRDIR/ps3/audio/sfx/`) start in the same encrypted
+   sector range, so they have no plaintext RPF header.
+
+The disc key is not in the image, and decryption is out of scope for this
+project (no console-security circumvention or package decryption, `CLAUDE.md`
+rule 4). Even with a decrypted image, the port has no SPU emulation, no
+PRX/NID layer, no RSX GPU backend and no input, audio or storage, so GTA IV
+cannot run yet.
 
 The disc metadata is valid: `PARAM.SFO` reports `Grand Theft Auto IV`
 (`BLUS30127`, version 01.01, `BOOTABLE 1`). See `docs/GTA_IV_ANALYSIS.md`.
@@ -110,8 +118,9 @@ list. The short version:
   the source, program kind and instruction count). `.rpf` packages are not
   scanned because RPF parsing is not implemented. A disc with no
   CgBinaryProgram shader fails with an explicit error.
-- **GTA IV test disc**: `EBOOT.BIN` and all 38 `.rpf` packages are filler, so
-  `--compile-shaders` fails with "no RSX shader programs found" (RPF not
+- **GTA IV test disc**: `EBOOT.BIN` and all 38 `.rpf` packages start in the
+  encrypted sector range of the retail disc image (decryption out of scope),
+  so `--compile-shaders` fails with "no RSX shader programs found" (RPF not
   scanned), `--launch` reports `PreflightBlocked(2)`, and
   `--launch --compile-shaders-on-launch` stops with `ShaderCompileFailed`.
   No PS3 game has run yet; execution is tested with synthetic ELF, SELF and

@@ -11,8 +11,8 @@ compiles, unit-tested, integration-tested, verified against the target.
 | PARAM.SFO | implemented, unit-tested, run on GTA IV disc | observed + documented | 12 entries parsed on test disc |
 | ELF64 big-endian PPC64 | implemented, unit-tested | documented | header, program headers, section headers; synthetic fixture only |
 | SELF wrapper (plaintext headers) | implemented, unit-tested | documented | no decryption or decompression; synthetic fixture only |
-| Boot preflight | implemented, run on GTA IV disc | observed | fails loudly; exit code 1 on test disc; execution backend step is Ok for ET_EXEC, Failed for ET_DYN/PRX or unreadable EBOOT.BIN |
-| RAGE RPF2/RPF3 packages | not started | documented | test disc payloads are filler, cannot validate |
+| Boot preflight | implemented, run on GTA IV disc | observed | fails loudly; exit code 1 on test disc (2 blockers); parses the sector 0 disc encryption region table and reports a `disc encryption` step; execution backend step is Ok for ET_EXEC, Failed for ET_DYN/PRX or unreadable EBOOT.BIN |
+| RAGE RPF2/RPF3 packages | not started | documented | test disc `.rpf` files start in the encrypted disc sector range (decryption out of scope), so a parser cannot be validated against it |
 | PRX module info / NID tables | not started | documented | |
 | ELF64 `ET_EXEC` loader | implemented, unit-tested | documented | maps `PT_LOAD` segments and a 1 MiB stack; `ET_DYN`/PRX rejected |
 | Cell PPE interpreter (PPC64 big-endian, integer/FP subset) | implemented, unit-tested, runs small test ELF | documented | unsupported instructions/forms, SPRs, traps, non-default FP rounding for arithmetic and `sc` outside the LV2 subset fail loudly; `sc` dispatches to `lv2.rs`; `stfs` truncates like the ISA; FPSCR exception flags and alignment exceptions not modelled |
@@ -36,15 +36,18 @@ compiles, unit-tested, integration-tested, verified against the target.
 | Disc image opens | yes — UDF, volume "GRAND THEFT AUTO IV", 11,287,068,672 bytes |
 | `PS3_DISC.SFB` | valid — magic `.SFB`, version `0x00010000` |
 | `PARAM.SFO` | valid — TITLE "Grand Theft Auto IV", TITLE_ID BLUS30127, VERSION 01.01, APP_VER 01.00, PS3_SYSTEM_VER 02.1700, BOOTABLE 1 |
-| `PS3_GAME/USRDIR/EBOOT.BIN` | **not a SELF or ELF** — high-entropy filler (7.9998 bits/byte) |
-| 38 `.rpf` packages (3 top-level, 35 under `ps3/audio/sfx/`) | **no RPF header** — high-entropy filler (~7.997 bits/byte) |
+| Sector 0 disc encryption region table | readable — 2 unencrypted regions (`0x0..0x69f`, `0x521840..0x54185f`); game-data range `0x69f..0x521840` is encrypted; per-disc key not in the image |
+| `PS3_GAME/USRDIR/EBOOT.BIN` | **not a plaintext SELF or ELF** — starts in the encrypted disc sector range (sector `0x517cba`, entropy 7.9998 bits/byte) |
+| 38 `.rpf` packages (3 top-level, 35 under `ps3/audio/sfx/`) | **no plaintext RPF header** — start in the encrypted disc sector range (~7.997 bits/byte) |
 | Boot preflight | **cannot boot** — 2 blockers (EBOOT.BIN, RAGE packages); execution backend not reached |
 | Launcher `--scan` on the ISO folder | lists the GTA IV ISO, exit 0 |
 | Launcher `--compile-shaders` | fails loudly: no RSX shader programs found (scanned `EBOOT.BIN`, 0 shaders; RPF packages not scanned), exit 1 |
 | Launcher `--launch` | runs preflight, reports 2 blockers, exit 1 (game not started) |
 | Launcher `--launch --compile-shaders-on-launch` | stops after the shader error (`ShaderCompileFailed`), preflight not reached, exit 1 |
 
-No PS3 game code has been executed: the disc's `EBOOT.BIN` is filler. Game
+No PS3 game code has been executed: the disc's `EBOOT.BIN` is inside the retail
+disc's encrypted sector range (decryption is out of scope; see
+`docs/GTA_IV_ANALYSIS.md`). Game
 code execution is covered by synthetic ISO/ELF/SELF tests only (hello program
 with TTY output and exit code, plaintext SELF wrapper, memory alloc/free,
 unknown syscall, step limit). The GTA IV disc has no real shader blob, so

@@ -66,7 +66,9 @@ hypothesis to verify.
 - `[PUB]` PRX modules embed module info in the first `PT_LOAD` segment and
   import/export libraries by 32-bit NIDs. (psdevwiki PRX, NID)
 - `[OBS]` The test disc's `EBOOT.BIN` does not start with `SCE\0` or `\x7fELF`;
-  its first 1 MiB has entropy 7.9998 bits/byte. It is filler, not a SELF.
+  its first 1 MiB has entropy 7.9998 bits/byte. It lies in the disc's encrypted
+  sector range (section 5), so neither a SELF header nor the payload is in the
+  clear on the retail image.
 
 ## 4. PARAM.SFO
 
@@ -108,6 +110,22 @@ hypothesis to verify.
     sector 5,340,346) resolve.
 - `[OBS]` ISO9660 directory records agree with the UDF file locations for the
   files checked. Large files use multi-extent records (`CNT.bik`, `weazel.bik`).
+- `[PUB]` Some sector ranges of a PS3 Blu-ray disc are encrypted at the block
+  device layer, not per file. Sector 0 holds the region table: a big-endian
+  `u32` count of unencrypted regions, two zero words, then boundaries at
+  offsets 12, 16, 20 ...; regions alternate unencrypted/encrypted and the last
+  boundary is the last sector index. Each encrypted 2048-byte sector is
+  AES-128-CBC with the per-disc key and a sector-number IV; the key comes from
+  the disc's hidden area (IRD file / `.dkey`) and is not in the image.
+  (psdevwiki "Bluray disc"; RPCS3 ISO loader and `.dkey` handling; Redump)
+- `[OBS]` Observed on the test disc: 2 unencrypted regions with boundaries
+  `0x69f`, `0x521840`, `0x54185f` (last sector). The metadata sectors
+  (`PS3_DISC.SFB`, `PARAM.SFO`, icons, ...) are in `0x0..0x69f` in the clear;
+  the update region `0x521840..0x54185f` starts with the plaintext `SCEUF` PUP
+  header; the game-data range `0x69f..0x521840` holds `EBOOT.BIN` (sector
+  `0x517cba`), all 38 `.rpf` packages and all `.img`/`.bik` files and is
+  encrypted. The image matches the Redump entry for BLUS30127 v01.01 (size,
+  file tree).
 
 ## 6. RAGE packages (GTA IV)
 
@@ -118,9 +136,13 @@ hypothesis to verify.
   GTA IV Audio / MCLA; confirm per archive. (GTAMods RPF archive; ThirteenAG
   GTAIV.EFLC.FusionFix rpfloader)
 - `[OBS]` On the test disc, all 38 `.rpf` files (3 top-level plus 35 under
-  `ps3/audio/sfx/`) do not start with `RPF` + digit; their first 64 KiB have
-  entropy 7.9966 to 7.9977 bits/byte. They are filler, so RPF parsing cannot be
+  `ps3/audio/sfx/`) start in the encrypted sector range; they do not start
+  with `RPF` + digit and their first 64 KiB have entropy 7.9966 to 7.9977
+  bits/byte. They are not plaintext RPF archives, so RPF parsing cannot be
   validated on this disc.
+- `[PUB]` PS3 GTA IV RPF archives are encrypted by RAGE on top of the disc
+  layer; community tools decrypt them with a key taken from the decrypted game
+  executable (OpenIV/SparkIV on PC; the PS3 key differs).
 
 ## 7. LV2 syscalls
 
@@ -144,6 +166,9 @@ hypothesis to verify.
 - psdevwiki: PARAM.SFO — https://www.psdevwiki.com/ps3/PARAM.SFO
 - psdevwiki: PS3_DISC.SFB — https://www.psdevwiki.com/ps3/PS3_DISC.SFB
 - psdevwiki: CELL BE — https://www.psdevwiki.com/ps3/CELL_BE
+- psdevwiki: Bluray disc — https://www.psdevwiki.com/ps3/Bluray_disc
+- Redump: Grand Theft Auto IV (PS3, BLUS-30127) — http://redump.org/disc/16201
+- RPCS3 ISO loader and IRD/`.dkey` handling — https://github.com/RPCS3/rpcs3/blob/master/rpcs3/Loader/ISO.h
 - psdevwiki: RSX — https://www.psdevwiki.com/ps3/RSX
 - psdevwiki: PRX — https://www.psdevwiki.com/ps3/PRX
 - psdevwiki: NID — https://www.psdevwiki.com/ps3/NID

@@ -61,6 +61,9 @@ D3D12.x wrapper and RDNA2 shader translator are not reused by the PS3 path.
 - Metadata partition rule observed on the GTA IV disc: virtual blocks below the
   metadata file size map through the metadata file extents; blocks at or above
   it map directly to the physical partition.
+- Sector 0 disc encryption region table (`DiscRegions`): count, boundaries and
+  encrypted/unencrypted sector ranges; `read_raw_sector` reads raw sectors.
+  Diagnostic only: the reader never decrypts anything.
 
 ### 2. Executable layer — parsers implemented
 
@@ -79,9 +82,13 @@ D3D12.x wrapper and RDNA2 shader translator are not reused by the PS3 path.
 1. Open the disc image.
 2. Check `PS3_DISC.SFB`.
 3. Parse `PS3_GAME/PARAM.SFO`.
-4. Check the `.rpf` packages in `PS3_GAME/USRDIR` for RPF headers.
-5. Identify `PS3_GAME/USRDIR/EBOOT.BIN` (SELF, ELF or unknown payload).
-6. Check the executable for the execution backend: a plain ELF or plaintext
+4. Read the sector 0 disc encryption region table and report the encrypted and
+   unencrypted sector ranges (diagnostic only; nothing is decrypted).
+5. Check the `.rpf` packages in `PS3_GAME/USRDIR` for plaintext RPF headers;
+   if they start in an encrypted range, the failure message says so.
+6. Identify `PS3_GAME/USRDIR/EBOOT.BIN` (SELF, ELF or unknown payload); if it
+   starts in an encrypted range, the failure message names the range.
+7. Check the executable for the execution backend: a plain ELF or plaintext
    SELF `ET_EXEC` is Ok; `ET_DYN`/PRX modules and unreadable executables fail
    loudly with the reason.
 
@@ -229,7 +236,7 @@ Window, input, audio, storage and timing behind host-agnostic interfaces.
 ## Data flow to "first frame" (target path)
 
 1. Open the disc image and read `PARAM.SFO`. — done
-2. Locate and parse `EBOOT.BIN` (SELF or ELF). — parsers done; test disc payload is filler
+2. Locate and parse `EBOOT.BIN` (SELF or ELF). — parsers done; the test disc payload is in the encrypted disc sector range (decryption out of scope)
 3. Load the ELF segments and PRX dependencies. — plain ELF64 ET_EXEC loading done; PRX dependencies not started
 4. Start the Cell PPE at the entry point with the LV2 environment. — PPE interpreter, ET_EXEC/SELF entry, LV2 syscall subset and EBOOT.BIN run (single thread) done
 5. Serve syscalls and PRX imports from HLE libraries. — LV2 subset done; PRX/NID HLE not started

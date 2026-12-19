@@ -63,7 +63,8 @@ and observed.
 - All 38 `.rpf` packages (3 top-level: `audio.rpf`, `common.rpf`, `ps3.rpf`;
   35 under `ps3/audio/sfx/`): no RPF magic. Top-level first bytes
   `19 34 22 9e`, `dd 14 c4 d5`, `b6 49 af c9`; entropy about 7.997 bits/byte
-  over 64 KiB. High-entropy filler.
+  over 64 KiB. High-entropy data (later identified as the disc's sector
+  encryption; see "Getting GTA IV running" below).
 - Small files are valid: `ICON0.PNG` and `PIC0.PNG` start with PNG magic;
   `SND0.AT3` starts with `RIFF`/`WAVE`; `PS3UPDAT.PUP` starts with `SCEUF`.
 
@@ -81,9 +82,11 @@ and observed.
   - `[ok]` PS3_DISC.SFB: magic .SFB, version 0x00010000
   - `[ok]` PARAM.SFO: TITLE "Grand Theft Auto IV", TITLE_ID BLUS30127, ...
   - `[FAIL]` RAGE packages: 38 packages under PS3_GAME/USRDIR, 0 with a valid
-    RPF header, 38 without (all high-entropy filler, 7.9966 to 7.9977
-    bits/byte over 65,536 bytes each)
-  - `[FAIL]` EBOOT.BIN: not a PS3 SELF or ELF executable (high-entropy filler)
+    RPF header, 38 without (all high entropy, 7.9966 to 7.9977 bits/byte over
+    65,536 bytes each; later identified as the disc's sector encryption, see
+    "Getting GTA IV running" below)
+  - `[FAIL]` EBOOT.BIN: not a PS3 SELF or ELF executable (high entropy;
+    encrypted, see "Getting GTA IV running" below)
   - `[skip]` execution backend: not reached
 
 ### Audit corrections
@@ -101,7 +104,8 @@ and observed.
 - The PS3 port has a working disc/executable inspection foundation and a
   fail-loud boot preflight.
 - The provided GTA IV disc cannot boot: its large payload files are
-  high-entropy filler, not valid SELF/RPF data.
+  high-entropy data inside the disc's encrypted sector range, not plaintext
+  SELF/RPF data (corrected 2026-12-18; see "Getting GTA IV running" below).
 - Even with a valid disc, the port has no complete execution environment yet
   (see the next entry).
 
@@ -207,8 +211,8 @@ encodings, QEMU and RPCS3, then ran an independent audit pass.
 
 ### Remaining gaps
 
-- No real PS3 executable has run (disc `EBOOT.BIN` is filler); the interpreter
-  is tested only with hand-built fixtures.
+- No real PS3 executable has run (disc `EBOOT.BIN` is inside the encrypted
+  disc sector range); the interpreter is tested only with hand-built fixtures.
 - No SPU emulation, LV2 syscalls, PRX/NID/ET_DYN loading or RSX backend; GTA IV
   still cannot boot.
 - FPSCR exception flags/traps, alignment exceptions (unaligned multi-byte
@@ -422,7 +426,7 @@ and signed the launcher exe and MSI.
     bytes, scanned 18468872 bytes): 0 shader(s)); .rpf packages are not
     scanned because RPF package parsing is not implemented`, exit 1.
   - `--launch <iso>` → preflight reports 2 blockers (38 RAGE packages,
-    EBOOT.BIN filler), `Launch outcome: PreflightBlocked(2)`, exit 1.
+    EBOOT.BIN encrypted), `Launch outcome: PreflightBlocked(2)`, exit 1.
   - `--launch <iso> --compile-shaders-on-launch` → shader error, `Launch
     stopped: shader compilation did not succeed.`, `Launch outcome:
     ShaderCompileFailed`, exit 1.
@@ -468,12 +472,101 @@ and signed the launcher exe and MSI.
 
 ### Remaining gaps
 
-- No PS3 game has run yet: the test disc's `EBOOT.BIN` and `.rpf` files are
-  filler, so game execution and shader translation have synthetic-fixture
-  coverage only. SPUs, PRX/NID HLE, RPF parsing, threads/filesystem syscalls
-  and an RSX GPU renderer are not implemented; unsupported features fail
-  loudly.
+- No PS3 game has run yet: the test disc's `EBOOT.BIN` and `.rpf` files lie in
+  the disc's encrypted sector range (decryption out of scope), so game
+  execution and shader translation have synthetic-fixture coverage only. SPUs,
+  PRX/NID HLE, RPF parsing, threads/filesystem syscalls and an RSX GPU renderer
+  are not implemented; unsupported features fail loudly.
 - The self-signed certificate is trusted only on this PC; other PCs show an
   unknown publisher until they trust `installer/playbox-codesign.cer`.
 - The GUI window with the new run path was not viewed; headless flows and
   unit tests cover it. Installer wizard pages were not clicked.
+
+---
+
+## Getting GTA IV running — investigation and root cause (2026-12-18)
+
+### What was checked
+
+- Re-ran `playbox-launcher --launch <GTA IV ISO>`: preflight blocks at
+  `EBOOT.BIN` and the 38 `.rpf` packages (`PreflightBlocked(2)`, exit 1).
+- Recomputed the ISO SHA-256 (53 s):
+  `1e49b01a223cfcd22f310b0b7b8b1a1e77ad7c04ceb48beb898ec84a121467b4`,
+  identical to the first analysis. Size 11,287,068,672 bytes, 178 files, 33
+  directories; title and version match the Redump entry for GTA IV PS3
+  BLUS30127 v01.01 (disc 16201) and the IRD database entry (178 files, same
+  size). The image is a real retail disc dump, not a synthetic image.
+- Read sector 0 of the ISO: bytes `00 00 00 02 00 00 00 00 00 00 00 00 00 00 06
+  9f 00 52 18 40 00 54 18 5f`; that is a PS3 disc region table (big-endian)
+  with 2 unencrypted regions and boundaries `0x69f`, `0x521840`, `0x54185f`
+  (last sector, 5,511,263 of 5,511,264 sectors).
+  - `0x0..0x69f` is unencrypted: `PARAM.SFO` (sector 0x2c1), `PS3_DISC.SFB`,
+    icons and other metadata are plaintext.
+  - `0x69f..0x521840` is encrypted. `EBOOT.BIN` starts at sector `0x517cba`
+    (UDF block `0x517b1a`), `audio.rpf` at `0x515710`, `common.rpf` at
+    `0x515bef`, `ps3.rpf` at `0x519ff5`; the `.img`/`.bik` files are in the
+    same range.
+  - `0x521840..0x54185f` is unencrypted: `PS3_UPDATE/PS3UPDAT.PUP` starts at
+    sector `0x521840` with plaintext `SCEUF`.
+- Sampling the first bytes of files confirms this: metadata files are valid
+  (PNG, SFO, SFB, SCEUF) while `EBOOT.BIN`, the `.rpf` files and `.img`/`.bik`
+  files are high entropy.
+- Public documentation (psdevwiki "Bluray disc", RPCS3 ISO/dkey handling,
+  Redump) confirms retail PS3 discs encrypt selected sector ranges with
+  AES-128-CBC per sector and a per-disc key that is not stored in the image.
+  Retail `EBOOT.BIN` is a SELF container with encrypted segments (needs
+  console SELF keys), and PS3 GTA IV `.rpf` archives are RAGE-encrypted (key
+  inside the decrypted executable).
+
+### Root cause
+
+The earlier "high-entropy filler" diagnosis was wrong. The data is encrypted
+retail disc content; no parser bug causes the boot failure. Writing the game
+data needs the per-disc key (not in the image), and then SELF and RAGE
+decryption, which the project forbids (CLAUDE.md rule 4: no console-security
+circumvention, key extraction or package decryption). In addition, the port
+still lacks SPU emulation, PRX/NID system libraries, an RSX GPU backend and
+host services; GTA IV cannot run in this emulator yet even with a readable
+image.
+
+### Changes
+
+- `disc.rs`: `DiscRegions` parses the sector 0 region table (big-endian count,
+  boundaries, encrypted/unencrypted ranges, `is_encrypted`);
+  `DiscImage::read_raw_sector` reads raw sectors; 3 new tests (observed GTA IV
+  table, three-region example, malformed tables).
+- `boot.rs`: the preflight now has a `disc encryption` step that reports the
+  encrypted and unencrypted sector ranges; the `RAGE packages` and `EBOOT.BIN`
+  failures say when the files start inside the encrypted range and that
+  decryption is out of scope; the "filler" wording is gone. 1 new test.
+- Docs: README, CLAUDE, `docs/GTA_IV_ANALYSIS.md`, `PS3_RESEARCH.md`,
+  `COMPATIBILITY.md`, `TECHNICAL_DEBT.md`, `ARCHITECTURE.md`, `DECISIONS.md`
+  (PS3-ADR-010) and this log now state the observed root cause instead of
+  "filler".
+
+### Commands and results
+
+- `cargo test --release --workspace --locked` → passes (tombox-ps3 92 unit + 4
+  integration; tombox-launcher 10 unit).
+- `ps3-boot <GTA IV ISO>` → exit 1, 2 blockers; new steps:
+  - `[ok  ] disc encryption: sector 0 region table: encrypted sectors [0x69f..0x521840], unencrypted sectors [0x0..0x69f, 0x521840..0x541860]; the per-disc key is not in the image and decryption is out of scope (CLAUDE.md rule 4)`
+  - `[FAIL] RAGE packages: 38 package(s) ...; all 38 package(s) start in the encrypted sector range(s) [0x69f..0x521840] listed in sector 0: their contents are encrypted retail disc data, so no plaintext RPF header can exist without decryption (out of scope: CLAUDE.md rule 4)`
+  - `[FAIL] EBOOT.BIN: ... entropy 7.9998 bits/byte; the file starts at sector 0x517cba, inside the encrypted sector range(s) [0x69f..0x521840] listed in sector 0: this is encrypted retail disc data, not a plaintext header. Decryption needs the per-disc key and is out of scope (CLAUDE.md rule 4)`
+- `playbox-launcher --launch <GTA IV ISO>` → new signed build reports the same
+  steps, `Game cannot start: 2 blocker(s).`, `PreflightBlocked(2)`, exit 1.
+- `./tools/build-launcher-msi.sh` → exit 0; exe 13,258,392 bytes (SHA-256
+  `0e415f23057f6363334cd9b05781853a078bb000e47ce306cabdaeda9c111635`), MSI
+  4,575,232 bytes (SHA-256
+  `a457549c66c174a50d0854ece3fa5a62d2b96a9d5969e692eacefe19a2e0d377`); both
+  verified by `signtool verify /pa /v` with 0 errors and 0 warnings. Replaced
+  the `v0.1.0` release asset with the new signed MSI and updated the release
+  notes.
+
+### Remaining hard blockers
+
+- Encrypted retail disc image (disc key not in the image; decryption out of
+  scope per rule 4).
+- SELF and RAGE encryption layers on top of the disc encryption.
+- No SPU emulation, PRX/NID HLE, RSX command stream/GPU backend, threads,
+  filesystem, input, audio or storage. GTA IV cannot run until those exist and
+  a readable (plaintext) game image is supplied.

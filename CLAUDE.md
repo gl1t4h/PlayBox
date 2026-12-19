@@ -45,7 +45,7 @@ PS3 port.
   RSX CgBinaryProgram parsing and GLSL 330 translation (`rsx.rs`), shader
   precompilation (`shaders.rs`: scans EBOOT.BIN and loose files, writes
   `<vp|fp>-<sha256>.glsl` + `manifest.txt`), fail-loud boot preflight.
-  88 unit tests and 4 integration tests pass.
+  92 unit tests and 4 integration tests pass.
 - `ps3-inspect`, `ps3-boot` and `ps3-run` binaries.
 - `crates/tombox-launcher`: Windows launcher (`playbox-launcher.exe`, eframe
   GUI + headless flags) with a saved game folder, `.iso` list, "Compile
@@ -67,18 +67,22 @@ PS3 port.
   when the guest exits. Other syscalls, unsupported instructions, SPRs,
   invalid forms and non-default FPSCR rounding for arithmetic fail loudly;
   FPSCR exception flags and alignment exceptions are not modelled.
-- Test disc: metadata valid (GTA IV, BLUS30127, BOOTABLE 1); EBOOT.BIN and all
-  38 .rpf packages are high-entropy filler, not valid SELF/RPF data.
+- Test disc: metadata valid (GTA IV, BLUS30127, BOOTABLE 1) and the image is a
+  retail disc dump. Its game data is encrypted at the disc sector layer
+  (sector 0 region table: sectors 0x69f..0x521840 encrypted; EBOOT.BIN at
+  sector 0x517cba and all 38 .rpf packages start there), with nested SELF and
+  RAGE encryption. No plaintext SELF/ELF/RPF header is present; decryption is
+  out of scope (rule 4).
 - Not started: Cell SPU emulation, PRX/NID HLE, ET_DYN/PRX loading, RPF
   parsing, RSX GPU command stream and drawing, audio, input, storage, threads
   and filesystem syscalls.
 
 ## Next steps
 
-1. Validate the parsers, execution and shader translation on a disc with real
-   SELF/RPF/shader payloads (the test disc's EBOOT.BIN and .rpf files are
-   filler, so game execution and shader precompile are tested with synthetic
-   fixtures only).
+1. Validate the parsers, execution and shader translation on a decrypted or
+   plaintext disc image with real SELF/RPF/shader payloads (the retail test
+   disc's payloads are encrypted and decryption is out of scope, so game
+   execution and shader precompile are tested with synthetic fixtures only).
 2. Parse PRX module info and NID import/export tables; add ET_DYN/PRX loading.
 3. Add RPF2/RPF3 header parsing so shaders inside packages can be scanned.
 4. Expand the Cell PPE interpreter (exceptions, time base, atomics, remaining

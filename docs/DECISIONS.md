@@ -75,7 +75,8 @@ proceeds bottom-up with tested parsers and a fail-loud preflight.
 **Evidence.** The test disc is a UDF 2.50 hybrid image. Before any emulation can
 run, the runtime must read the disc, parse `PARAM.SFO`, locate `EBOOT.BIN`, and
 parse SELF/ELF headers. The test disc's payloads turned out to be high-entropy
-filler, which the runtime must report instead of crashing or pretending.
+data (later identified as the disc's own sector encryption, PS3-ADR-010),
+which the runtime must report instead of crashing or pretending.
 
 **Options.**
 1. Start with the CPU interpreter.
@@ -89,7 +90,7 @@ binaries.
 **Rejected.** Option 1 and 3 need a way to load a disc and executable first.
 
 **Risks.** The parsers are validated on synthetic fixtures and one disc with
-filler payloads; real SELF/RPF payloads still need validation.
+encrypted payloads; real SELF/RPF payloads still need validation.
 
 **Tests.** 12 unit tests (synthetic ISO9660 image, synthetic UDF metadata
 partition image, SFO, ELF, SELF, boot). `ps3-boot` run on the GTA IV disc.
@@ -132,8 +133,8 @@ backend. How should the first CPU layer be built without overstating what it
 can do?
 
 **Evidence.** PS3 code is ELF64 big-endian PowerPC64 (`EM_PPC64`). The GTA IV
-disc's `EBOOT.BIN` is filler, so a hand-built test ELF is needed to validate
-the interpreter. The Power ISA documents the instruction encodings and
+disc's `EBOOT.BIN` is inside the encrypted disc sector range (PS3-ADR-010), so
+a hand-built test ELF is needed to validate the interpreter. The Power ISA documents the instruction encodings and
 semantics (carry, overflow, CR0, shift behavior).
 
 **Options.**
@@ -203,7 +204,8 @@ translation and code signing are now implemented.)
 **Problem.** The launcher could run the boot preflight but never executed a
 game. The user asked to implement game execution. There is no SPU emulation,
 no PRX/NID library layer and no RSX backend, and the test disc's `EBOOT.BIN`
-is filler, so there is no real PS3 executable to test with.
+is inside the encrypted disc sector range (PS3-ADR-010), so there is no real
+readable PS3 executable to test with.
 
 **Evidence.** PS3 `sc` passes the syscall number in r11 and arguments in
 r3-r10, returns the result in r3, and reports errors as 32-bit `CELL_E*` codes
@@ -256,8 +258,8 @@ integration; tombox-launcher: 10).
 "compile shaders on launch") that always failed because no RSX shader parser,
 translator or cache writer existed. The user asked to implement RSX shader
 translation. There is no RSX command stream decoder, no host GPU backend and
-no real shader blob on the test disc (EBOOT.BIN and all `.rpf` files are
-filler).
+no readable shader blob on the test disc (EBOOT.BIN and all `.rpf` files start
+in the encrypted disc sector range; PS3-ADR-010).
 
 **Evidence.** PS3 shaders are compiled by Sony's Cg compiler into
 CgBinaryProgram blobs (profiles 7003 `sce_vp_rsx` vertex and 7004
@@ -304,7 +306,7 @@ only: nothing compiles, links or draws it yet, and the emitted helpers were
 not compiled by a GLSL compiler. Validation uses synthetic CgBinaryProgram
 blobs (tests in `rsx.rs` and `shaders.rs`), not real game shaders. The test
 disc still fails the shader step with "no RSX shader programs found" because
-its EBOOT.BIN is filler and `.rpf` is not scanned.
+its EBOOT.BIN is encrypted (no plaintext shader data) and `.rpf` is not scanned.
 
 **Tests.** `rsx.rs` unit tests (container parsing, vertex/fragment decoding,
 translation, loud errors), 5 `shaders.rs` tests (scan + write cache,
@@ -374,14 +376,75 @@ PowerShell hangs on this PC.
 key, `Root` and `TrustedPublisher` present (`status` exits 0). Running `install`
 again with the certificate already trusted keeps it and exits 0 without asking
 for confirmation.
-`./tools/build-launcher-msi.sh` → exe (13,250,200 bytes, SHA-256
-`e0db8e628534e99979df5449bf09927712dd75a01a6e90d0aeb6c3018456100d`) and MSI
+`./tools/build-launcher-msi.sh` → exe (13,258,392 bytes, SHA-256
+`0e415f23057f6363334cd9b05781853a078bb000e47ce306cabdaeda9c111635`) and MSI
 (4,575,232 bytes, SHA-256
-`de4c70d5dd9abaa0fd9ca26b1996e9c2a7a75f0d9db827dae15d890a8462309d`) both
+`a457549c66c174a50d0854ece3fa5a62d2b96a9d5969e692eacefe19a2e0d377`) both
 verified by `signtool verify /pa /v` with 0 errors and a DigiCert RFC 3161
-timestamp (rebuilt after the audit fixes; the earlier build was 13,248,152 /
-4,571,136 bytes). Silent install to a chosen folder installed the signed exe
+timestamp (rebuilt after the audit fixes and the disc-encryption diagnostics;
+the earlier build was 13,250,200 / 4,575,232 bytes). Silent install to a chosen folder installed the signed exe
 (`signtool verify /pa` passes, `--version` = 0.1.0); uninstall exited 0 and
 removed the exe and product registration (leftover shortcut and HKCU key on
 this PC are caused by a stale registration from an earlier test install, see
 `docs/TECHNICAL_DEBT.md`).
+
+---
+
+## PS3-ADR-010 — The test disc's payloads are encrypted retail disc data; GTA IV cannot run from this image
+
+**Date:** 2026-12-18
+
+**Problem.** The user asked to get GTA IV running on the PS3 port. The boot
+preflight fails on the provided disc at `EBOOT.BIN` and the 38 `.rpf`
+packages. Earlier notes called those files high-entropy "filler". Was that
+right, and is there a code fix that lets the game boot?
+
+**Evidence (observed on the image).**
+- ISO SHA-256 `1e49b01a223cfcd22f310b0b7b8b1a1e77ad7c04ceb48beb898ec84a121467b4`
+  (recomputed; unchanged), 11,287,068,672 bytes, 178 files and 33 directories;
+  title and version match the Redump entry for GTA IV PS3 BLUS30127 v01.01
+  (disc 16201) and the IRD database entry for BLUS30127 01.01 (178 files, same
+  size). The image is a retail disc dump.
+- Sector 0 holds a PS3 disc region table (big-endian): 2 unencrypted regions,
+  boundaries `0x69f`, `0x521840`, `0x54185f` (last sector). `PS3_DISC.SFB`,
+  `PARAM.SFO`, icons and other metadata in `0x0..0x69f` are plaintext; the
+  update PUP at `0x521840` starts with plaintext `SCEUF`. The whole range
+  `0x69f..0x521840` is encrypted, and `EBOOT.BIN` (sector `0x517cba`), all 38
+  `.rpf` packages and the `.img`/`.bik` files start there.
+- Documented PS3 retail disc layout: encrypted sector ranges use per-sector
+  AES-128-CBC with a per-disc key that is not in the image (IRD/`.dkey`).
+  Retail `EBOOT.BIN` is also a SELF container with encrypted segments, and PS3
+  GTA IV `.rpf` archives are RAGE-encrypted.
+- The port also has no SPU emulation, PRX/NID HLE layer, RSX command stream or
+  GPU drawing backend, input, audio or storage.
+
+**Options.**
+1. Decrypt the disc/SELF/RPF (download or use disc keys / console keys).
+2. Keep the no-decryption rule (PS3-ADR-004); report the real reason in the
+   preflight and docs; continue only with work that does not need the
+   encrypted payloads.
+3. Pretend the disc is valid (stub the preflight or fake a launch).
+
+**Decision.** Option 2. No decryption or key handling is added. The boot
+preflight reads the sector 0 region table (`DiscRegions` in `disc.rs`) and
+reports a `disc encryption` step; the `EBOOT.BIN` and RAGE package failure
+messages state when files start in an encrypted range and why this is out of
+scope. The incorrect "filler" diagnosis is corrected in all docs (the data is
+encrypted retail disc data, not random filler). No code change can make GTA IV
+boot from this image under rule 4, and the missing SPU/PRX/RSX layers are a
+separate, much larger gap.
+
+**Rejected.** Option 1 breaks the project's non-negotiable rule 4 (no
+console-security circumvention, key extraction or package decryption). Option
+3 is fake progress.
+
+**Risks.** The game still cannot run. Progress on execution and shader
+translation can only be validated with synthetic fixtures or a legitimately
+supplied plaintext/decrypted disc image, and a full GTA IV run would still
+need SPU emulation, PRX/NID libraries, an RSX GPU backend and host services.
+
+**Tests.** New `disc.rs` tests for the region table (GTA IV layout, three-region
+example, malformed tables); new `boot.rs` test for the encrypted-range message;
+`ps3-boot` on the GTA IV ISO reports the `disc encryption` step and says
+EBOOT.BIN (sector `0x517cba`) and all 38 `.rpf` packages start in the encrypted
+range.
