@@ -9,7 +9,7 @@
 
 use crate::disc::{DiscImage, DiscRegions, SECTOR};
 use crate::elf::{ElfFile, ET_DYN};
-use crate::rpf::{RpfArchive, RpfEntryKind, RpfHeader};
+use crate::rpf::{RpfArchive, RpfEntryKind};
 use crate::self_file::SelfFile;
 use crate::sfo::ParamSfo;
 use crate::{entropy, Error};
@@ -117,9 +117,6 @@ fn encrypted_rpfs_note(
     )
 }
 
-const RPF_PREFIX_LEN: usize = 64 * 1024;
-const MAX_RPF_TOC_READ: u64 = 64 * 1024 * 1024;
-
 /// Error text for the preflight without the generic `unsupported: ` prefix
 /// (the message itself says what is unsupported and why).
 fn rpf_message(e: Error) -> String {
@@ -129,63 +126,11 @@ fn rpf_message(e: Error) -> String {
     }
 }
 
-/// Parse one RAGE package for the preflight. Returns a one-line summary on
-/// success or the reason it failed (no RPF header, encrypted, malformed).
-fn inspect_rpf(
-    disc: &mut DiscImage,
-    path: &str,
-    size: u64,
-) -> std::result::Result<String, String> {
-    let (prefix, _) = disc
-        .read_prefix(path, RPF_PREFIX_LEN)
-        .map_err(|e| format!("cannot read: {e}"))?;
-    if prefix.len() < 4 || &prefix[0..3] != b"RPF" || !prefix[3].is_ascii_digit() {
-        let ent = entropy(&prefix);
-        return Err(format!(
-            "{size} bytes, first bytes [{}], entropy {:.4} over {} bytes: no RPF2/RPF3 header",
-            hex_prefix(&prefix, 4),
-            ent,
-            prefix.len()
-        ));
-    }
-    let header = RpfHeader::parse(&prefix).map_err(rpf_message)?;
-    if header.file_encryption_tag != 0 {
-        return Err(format!(
-            "{}: file contents are encrypted (FileDecryptionTag {:#010x}): the RAGE key is not available and decryption is out of scope (CLAUDE.md rule 4)",
-            header.version.name(),
-            header.file_encryption_tag
-        ));
-    }
-    let need = header.toc_end();
-    if need > size {
-        return Err(format!(
-            "{} table of contents is truncated: need {need} bytes (0x800 + {}), file is {size} bytes",
-            header.version.name(),
-            header.toc_size
-        ));
-    }
-    if need > MAX_RPF_TOC_READ {
-        return Err(format!(
-            "{} table of contents ({need} bytes) exceeds the {MAX_RPF_TOC_READ}-byte preflight limit",
-            header.version.name()
-        ));
-    }
-    let buf = if need <= prefix.len() as u64 {
-        prefix
-    } else {
-        disc.read_prefix(path, need as usize)
-            .map_err(|e| format!("cannot read table of contents: {e}"))?
-            .0
-    };
-    if (buf.len() as u64) < need {
-        return Err(format!(
-            "{} table of contents is truncated: need {need} bytes, read {}",
-            header.version.name(),
-            buf.len()
-        ));
-    }
-    let archive = RpfArchive::parse(&buf).map_err(rpf_message)?;
-    archive.validate_extents(size).map_err(rpf_message)?;
+/// Parse one RAGE package for the preflight with `RpfArchive::from_disc`
+/// (header, table of contents, tree, extent check). Returns a one-line
+/// summary on success or the reason it failed.
+fn inspect_rpf(disc: &mut DiscImage, path: &str) -> std::result::Result<String, String> {
+    let archive = RpfArchive::from_disc(disc, path).map_err(rpf_message)?;
     let files = archive.files();
     let (mut binaries, mut resources, mut compressed) = (0usize, 0usize, 0usize);
     for f in &files {
@@ -202,7 +147,7 @@ fn inspect_rpf(
     }
     Ok(format!(
         "{}; {} file(s) ({} binary, {} resource, {} compressed)",
-        header.describe(),
+        archive.header().describe(),
         files.len(),
         binaries,
         resources,
@@ -356,9 +301,9 @@ pub fn preflight(path: &Path) -> BootReport {
                 let mut good = 0usize;
                 let mut parsed = Vec::new();
                 let mut bad = Vec::new();
-                for (p, _, size) in &rpfs {
+                for (p, _, _) in &rpfs {
                     let name = p.strip_prefix(USRDIR_PREFIX).unwrap_or(p);
-                    match inspect_rpf(&mut disc, p, *size) {
+                    match inspect_rpf(&mut disc, p) {
                         Ok(summary) => {
                             good += 1;
                             parsed.push(format!("{name}: {summary}"));
@@ -809,6 +754,106 @@ mod tests {
         );
         assert!(
             d.contains("1 package(s) under PS3_GAME/USRDIR; 0 with a valid RPF table; 1 without"),
+            "{d}"
+        );
+        assert_eq!(r.failures.len(), 2, "{:?}", r.failures);
+    }
+
+    /// Plaintext big-endian RPF2 archive with `n` entries: root directory 0
+    /// plus `n - 1` empty binary files that share the name "a". The TOC is
+    /// `n * 16` bytes plus a small name table, rounded up to 16.
+    fn rpf2_flat_empty_files(n: u32) -> Vec<u8> {
+        assert!(n >= 1);
+        let entries_bytes = n as usize * 16;
+        let names: &[u8] = b"root\0a\0";
+        let toc_size = (entries_bytes + names.len()).next_multiple_of(16);
+        let mut out = vec![0u8; 0x800 + toc_size];
+        out[0..4].copy_from_slice(b"RPF2");
+        out[4..8].copy_from_slice(&(toc_size as u32).to_be_bytes());
+        out[8..12].copy_from_slice(&n.to_be_bytes());
+        // Root directory entry: name "root", children 1..n.
+        out[0x800..0x804].copy_from_slice(&0u32.to_be_bytes());
+        out[0x808..0x80c].copy_from_slice(&(0x8000_0000u32 | 1).to_be_bytes());
+        out[0x80c..0x810].copy_from_slice(&(n - 1).to_be_bytes());
+        for i in 1..n as usize {
+            let b = 0x800 + i * 16;
+            out[b..b + 4].copy_from_slice(&5u32.to_be_bytes()); // name "a"
+            // size 0, offset 0, stored size 0 (binary, not compressed)
+        }
+        out[0x800 + entries_bytes..0x800 + entries_bytes + names.len()].copy_from_slice(names);
+        out
+    }
+
+    #[test]
+    fn preflight_rereads_a_large_rpf_table_of_contents() {
+        let sfb = minimal_sfb();
+        let sfo = minimal_sfo();
+        let eboot = vec![0xAAu8; 2048];
+        let rpf = rpf2_flat_empty_files(5000);
+        // TOC end = 0x800 + 80,016 = 82,064 > the 64 KiB first read.
+        assert!(0x800 + 80_016 > 64 * 1024);
+        let img = build_iso(&[
+            ("PS3_DISC.SFB", &sfb),
+            ("PS3_GAME/PARAM.SFO", &sfo),
+            ("PS3_GAME/USRDIR/EBOOT.BIN", &eboot),
+            ("PS3_GAME/USRDIR/COUNT.RPF", &rpf),
+        ]);
+        let p = temp_file("large-toc-rpf-iso", &img);
+        let r = preflight(&p);
+        let _ = std::fs::remove_file(&p);
+
+        let step = r
+            .steps
+            .iter()
+            .find(|s| s.name == "RAGE packages")
+            .unwrap();
+        assert_eq!(step.status, StepStatus::Ok, "{}", step.detail);
+        assert_eq!(
+            step.detail,
+            "1 package(s), all with a valid RPF2/RPF3 table: COUNT.RPF: RPF2, 5000 entries, 80016-byte TOC at 0x800; plaintext TOC; 4999 file(s) (4999 binary, 0 resource, 0 compressed)"
+        );
+        // EBOOT.BIN is still the only blocker.
+        assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+    }
+
+    #[test]
+    fn preflight_fails_loudly_on_truncated_and_oversized_rpf_tables() {
+        let sfb = minimal_sfb();
+        let sfo = minimal_sfo();
+        let eboot = vec![0xAAu8; 2048];
+        let base = rpf2_archive(&[("a.bin", b"abc")]);
+        let mut truncated = base.clone();
+        truncated[4..8].copy_from_slice(&0x20_000u32.to_be_bytes()); // 128 KiB TOC
+        let mut oversized = base.clone();
+        oversized[4..8].copy_from_slice(&0x0500_0000u32.to_be_bytes()); // 80 MiB TOC
+        let img = build_iso(&[
+            ("PS3_DISC.SFB", &sfb),
+            ("PS3_GAME/PARAM.SFO", &sfo),
+            ("PS3_GAME/USRDIR/EBOOT.BIN", &eboot),
+            ("PS3_GAME/USRDIR/SHORT.RPF", &truncated),
+            ("PS3_GAME/USRDIR/HUGE.RPF", &oversized),
+        ]);
+        let p = temp_file("bad-toc-rpf-iso", &img);
+        let r = preflight(&p);
+        let _ = std::fs::remove_file(&p);
+
+        let step = r
+            .steps
+            .iter()
+            .find(|s| s.name == "RAGE packages")
+            .unwrap();
+        assert_eq!(step.status, StepStatus::Failed);
+        let d = &step.detail;
+        assert!(
+            d.contains("2 package(s) under PS3_GAME/USRDIR; 0 with a valid RPF table; 2 without"),
+            "{d}"
+        );
+        assert!(
+            d.contains("SHORT.RPF: RPF2 table of contents is truncated: need 133120 bytes (0x800 + 131072), file is 6144 bytes"),
+            "{d}"
+        );
+        assert!(
+            d.contains("HUGE.RPF: RPF2 table of contents (83888128 bytes) exceeds the 67108864-byte limit"),
             "{d}"
         );
         assert_eq!(r.failures.len(), 2, "{:?}", r.failures);

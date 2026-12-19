@@ -157,7 +157,7 @@ PS3 boot preflight: ...\Grand Theft Auto IV (USA) (En,Fr,De,Es,It).iso
   [ok  ] PS3_DISC.SFB: magic .SFB, version 0x00010000
   [ok  ] PARAM.SFO: TITLE "Grand Theft Auto IV", TITLE_ID BLUS30127, VERSION 01.01, APP_VER 01.00, PS3_SYSTEM_VER 02.1700, BOOTABLE 1
   [ok  ] disc encryption: sector 0 region table: encrypted sectors [0x69f..0x521840], unencrypted sectors [0x0..0x69f, 0x521840..0x541860]; the per-disc key is not in the image and decryption is out of scope (CLAUDE.md rule 4)
-  [FAIL] RAGE packages: 38 package(s) under PS3_GAME/USRDIR; 0 with a valid RPF table; 38 without: audio.rpf: 2553856 bytes, first bytes [19 34 22 9e], entropy 7.9974 over 65536 bytes: no RPF2/RPF3 header; ...; all 38 package(s) start in the encrypted sector range(s) [0x69f..0x521840] listed in sector 0: their contents are encrypted retail disc data, so no plaintext RPF header can exist without decryption; the per-disc key is not in the image and decryption is out of scope (CLAUDE.md rule 4)
+  [FAIL] RAGE packages: 38 package(s) under PS3_GAME/USRDIR; 0 with a valid RPF table; 38 without: audio.rpf: no RPF2/RPF3 header: 2553856 bytes, first bytes [19 34 22 9e], entropy 7.9974 bits/byte over 65536 bytes; ...; all 38 package(s) start in the encrypted sector range(s) [0x69f..0x521840] listed in sector 0: their contents are encrypted retail disc data, so no plaintext RPF header can exist without decryption; the per-disc key is not in the image and decryption is out of scope (CLAUDE.md rule 4)
   [FAIL] EBOOT.BIN: not a PS3 SELF or ELF executable: 18468872 bytes, first bytes [5d 20 2f 86 06 42 0d dc b5 d1 ad 8c 33 5b e0 a6], entropy 7.9998 bits/byte; the file starts at sector 0x517cba, inside the encrypted sector range(s) [0x69f..0x521840] listed in sector 0: this is encrypted retail disc data, not a plaintext header; the per-disc key is not in the image and decryption is out of scope (CLAUDE.md rule 4)
   [skip] execution backend: not reached: no readable PS3 executable was loaded
 RESULT: cannot boot (2 blocker(s))
@@ -168,8 +168,9 @@ first bytes and entropy (7.9966 to 7.9977 bits/byte over 65,536 bytes each).
 The step now uses the RPF2/RPF3 parser (`rpf.rs`); none of the 38 packages has
 an RPF header in the clear, so each fails before any table parse.
 `ps3-inspect --rpf PS3_GAME/USRDIR/ps3.rpf` fails loudly with
-`ps3.rpf: not an RPF archive: first bytes [b6 49 af c9]` (exit 1). The parser
-is validated with synthetic RPF2/RPF3 archives only, not with this disc.
+`no RPF2/RPF3 header: 63035392 bytes, first bytes [b6 49 af c9], entropy
+7.9973 bits/byte over 65536 bytes` (exit 1). The parser is validated with
+synthetic RPF2/RPF3 archives only, not with this disc.
 
 Range notation: the preflight prints sector ranges as `[start, end)` (end
 exclusive), while the sector 0 table's final boundary is the last sector index

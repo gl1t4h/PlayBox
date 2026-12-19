@@ -245,7 +245,7 @@ thread and no unmap on `sys_memory_free`.
 syscall test; launcher tests `launch_runs_bootable_iso_until_the_program_exits`,
 `compile_on_launch_succeeds_and_then_runs_the_game` and
 `launch_reports_execution_failure_for_a_bad_eboot`. Workspace
-`cargo test --release --workspace --locked` passes (tombox-ps3: 114 unit + 4
+`cargo test --release --workspace --locked` passes (tombox-ps3: 118 unit + 4
 integration; tombox-launcher: 10).
 
 ---
@@ -378,13 +378,13 @@ PowerShell hangs on this PC.
 key, `Root` and `TrustedPublisher` present (`status` exits 0). Running `install`
 again with the certificate already trusted keeps it and exits 0 without asking
 for confirmation.
-`./tools/build-launcher-msi.sh` → exe (13,281,432 bytes, SHA-256
-`0218de0d2b664f45ac5cc2b07c45360f9c4d406de3ab268fd0715426827f8a09`) and MSI
+`./tools/build-launcher-msi.sh` → exe (13,285,528 bytes, SHA-256
+`00271fc3228254277c331c5d4708507723669fbaf3dca4f154df82444ee9f4c8`) and MSI
 (4,587,520 bytes, SHA-256
-`70be826db2d92c653ede5fd6d3685fcf5ff793ac6f79e02ca4ff2e547d5987b1`) both
+`0dd3f50793ee58af0689882c13446a1259a37101ece7cee0be849b72b59c2564`) both
 verified by `signtool verify /pa /v` with 0 errors and a DigiCert RFC 3161
-timestamp (rebuilt after adding the RAGE RPF2/RPF3 parser; the earlier build
-was 13,261,976 / 4,579,328 bytes). Silent install to a chosen folder installed the signed exe
+timestamp (rebuilt after adding the RAGE RPF2/RPF3 parser and the review
+fixes; the earlier build was 13,261,976 / 4,579,328 bytes). Silent install to a chosen folder installed the signed exe
 (`signtool verify /pa` passes, `--version` = 0.1.0); uninstall exited 0 and
 removed the exe and product registration (leftover shortcut and HKCU key on
 this PC are caused by a stale registration from an earlier test install, see
@@ -484,41 +484,54 @@ header, so no real archive is available to validate against.
 
 **Decision.** Option 2. `crates/tombox-ps3/src/rpf.rs` implements
 `RpfHeader::parse` (magic/version, byte-order detection, header fields,
-encryption tags, `describe`) and `RpfArchive::parse` (TOC and name table,
-entries, strict tree checks: entry 0 is the root directory, every entry is
-reachable exactly once, child ranges are inside the table, RPF2 names are
-NUL-terminated UTF-8 without path separators or `.`/`..`). It provides
-`files`, `find`, `entry`, `validate_extents` (data ranges after the TOC and
-inside the archive size; uncompressed binary entries must have on-disk size
-equal to size) and `read`/`read_path` for uncompressed unencrypted binary
-entries. An encrypted TOC fails at parse; `read` refuses archives with
-`FileDecryptionTag` non-zero (rule 4), compressed entries (decompression not
-implemented) and resource entries (not extracted yet). `boot.rs` now parses
-each `.rpf` in the `RAGE packages` step (`inspect_rpf`: 64 KiB prefix,
-re-read up to the TOC end with a 64 MiB cap, extent check against the file
-size) and reports version, entry count and file counts. `ps3-inspect --rpf
-<disc-path>` lists a package. `test_support.rs` builds synthetic plaintext
+encryption tags, `describe`) and `RpfArchive` (`parse`, `from_disc`, `files`,
+`find`, `entry`, `validate_extents`, `read`, `read_path`). Parsing covers the
+TOC and name table, entries and strict tree checks: entry 0 is the root
+directory, every entry is reachable exactly once, child ranges are inside the
+table, nesting depth is at most 64 levels, RPF2 names are NUL-terminated UTF-8
+without path separators or `.`/`..`. Uncompressed binary entries must have
+on-disk size equal to size; one helper (`checked_data_range`) owns the range
+checks for both `validate_extents` and `read`. If both byte orders look
+plausible from the header fields, a failed table parse is retried in the
+other order. `RpfArchive::from_disc` is the single disc loader used by
+`boot.rs` and `ps3-inspect --rpf`: 64 KiB prefix, re-read up to the TOC end
+(64 MiB cap), file-encryption-tag refusal, truncation checks, then parse and
+extent validation against the file size. An encrypted TOC fails at parse;
+`read` refuses archives with `FileDecryptionTag` non-zero (rule 4), compressed
+entries (decompression not implemented) and resource entries (not extracted
+yet); `find` walks the tree directly. `boot.rs` uses the loader in the
+`RAGE packages` step and reports version, entry count and file counts.
+`ps3-inspect --rpf <disc-path>` lists a package and no longer prints the
+default SFO/USRDIR dump after it. `test_support.rs` builds synthetic plaintext
 RPF2 (big-endian and little-endian) and RPF3 archives. `shaders.rs` error
-text now says `.rpf` packages are not scanned yet because shader
-precompilation does not read package contents. Nothing is decrypted or
-decompressed.
+text says `.rpf` packages are not scanned yet because shader precompilation
+does not read package contents. Nothing is decrypted or decompressed.
 
 **Rejected.** Option 1 breaks rule 4 and the key is not in the image. Option
 3 leaves the requested parser missing. Guessing at encrypted tables or
 labelling encrypted data as parsed would be fake progress.
 
-**Risks / unverified.** All 15 `rpf.rs` tests and the 3 new `boot.rs` tests use
+**Risks / unverified.** All 17 `rpf.rs` tests and the 5 new `boot.rs` tests use
 synthetic archives only. The strict tree rules, `stored size == size` for
 uncompressed entries and the big-endian PS3 assumption are documented
-inferences, not observed on a real package. Overlapping file ranges are not
-checked. Decompression, RAGE resource extraction, RPF3 hash-to-name lookup
-and RPF0/RPF1/RPF4+ are not implemented. The retail ISO still cannot boot.
+inferences, not observed on a real package. Directory `entries_count` is read
+from the low 30 bits (Swage, `rage-rpf`); ThirteenAG FusionFix masks
+`0x0FFFFFFF` (28 bits); that conflict is unresolved without a real plaintext
+archive. Overlapping file ranges are not checked. `from_disc` keeps only the
+64 KiB prefix (or the TOC end when larger), so `read` works on a disc-loaded
+archive only when the data range lies inside that buffer. Decompression, RAGE
+resource extraction, RPF3 hash-to-name lookup and RPF0/RPF1/RPF4+ are not
+implemented. The retail ISO still cannot boot.
 
-**Tests.** 15 unit tests in `rpf.rs`, 3 new `boot.rs` tests
-(`preflight_parses_plaintext_rpf_packages`,
+**Tests.** 17 unit tests in `rpf.rs` (including a both-orders-plausible
+little-endian archive and a 65-level directory chain) and 5 new `boot.rs`
+tests (`preflight_parses_plaintext_rpf_packages`,
 `preflight_fails_loudly_on_encrypted_rpf_tables_and_files`,
-`preflight_fails_loudly_on_a_malformed_rpf_header`); workspace
-`cargo test --release --workspace --locked` passes (tombox-ps3: 114 unit + 4
+`preflight_fails_loudly_on_a_malformed_rpf_header`,
+`preflight_rereads_a_large_rpf_table_of_contents`,
+`preflight_fails_loudly_on_truncated_and_oversized_rpf_tables`); workspace
+`cargo test --release --workspace --locked` passes (tombox-ps3: 118 unit + 4
 integration; tombox-launcher: 10). `ps3-boot` on the GTA IV ISO still exits 1
 with 2 blockers; `ps3-inspect --rpf PS3_GAME/USRDIR/ps3.rpf` fails loudly with
-`not an RPF archive: first bytes [b6 49 af c9]` (exit 1).
+`no RPF2/RPF3 header: 63035392 bytes, first bytes [b6 49 af c9], entropy
+7.9973 bits/byte over 65536 bytes` (exit 1).

@@ -235,29 +235,47 @@ Honest ledger for the PS3 port. Updated continuously.
   entries the low byte of the offset word is the resource type and the stored
   size is the second word.
 - Byte order: big-endian (PS3) is tried first; little-endian (PC) is accepted
-  only when the big-endian fields are implausible and the little-endian fields
-  are plausible. If both interpretations are plausible the parser picks
-  big-endian. Caps: `1..=16,777,216` entries and a table of contents up to
-  256 MiB.
+  when the big-endian fields are implausible and the little-endian fields are
+  plausible. If both interpretations are plausible, a failed table parse is
+  retried in the other order; a both-orders-plausible little-endian archive is
+  covered by a test. Caps: `1..=16,777,216` entries and a table of contents up
+  to 256 MiB.
 - Strict validation, not yet checked against a real plaintext RPF archive:
   entry 0 is the root directory; every entry is reachable from the root
   exactly once (no cycles, shared children, or orphan entries); directory
-  child ranges are inside the entry table; RPF2 names are NUL-terminated UTF-8
-  without `/`, `\`, `.`, `..` or control characters; uncompressed binary
-  entries must have on-disk size equal to size; data ranges must start after
-  the table of contents and (with `validate_extents`) end inside the archive.
-  Overlapping file ranges are not checked.
+  child ranges are inside the entry table; nesting depth is at most 64 levels
+  (bounds path building in `files()` on hostile archives); RPF2 names are
+  NUL-terminated UTF-8 without `/`, `\`, `.`, `..` or control characters;
+  uncompressed binary entries must have on-disk size equal to size; data
+  ranges must start after the table of contents and end inside the archive
+  size. One helper (`checked_data_range`) owns these range checks for both
+  `validate_extents` and `read`. Overlapping file ranges are not checked.
+- Mask conflict: directory `entries_count` is read from the low 30 bits
+  (Swage, `rage-rpf`); ThirteenAG FusionFix masks `0x0FFFFFFF` (28 bits). The
+  parser uses 30 bits; this is unresolved without a real plaintext archive.
 - `RpfArchive::parse` rejects an encrypted table of contents (header tag
   non-zero). `RpfArchive::read` refuses archives with `FileDecryptionTag`
   non-zero, compressed entries (`decompression is not implemented`) and
-  resource entries (`not extracted yet`); it returns slices of the parsed
+  resource entries (`not extracted yet`); it returns slices of the loaded
   buffer for uncompressed unencrypted binary entries only. Nothing is
-  decrypted or decompressed.
-- The boot preflight and `ps3-inspect --rpf` read a 64 KiB prefix, re-read up
-  to the table-of-contents end (cap 64 MiB) when needed, then parse and call
-  `validate_extents` with the file size. All tests use synthetic RPF2/RPF3
-  archives (`test_support.rs`) Big-endian, little-endian, RPF3 hashes,
-  encrypted tags, compressed/resource entries, malformed trees/names/ranges.
+  decrypted or decompressed. `find` walks the tree directly (no full path
+  list allocation).
+- `RpfArchive::from_disc` is the one disc loader, used by the boot preflight
+  and `ps3-inspect --rpf`: read a 64 KiB prefix, reject data without an `RPF`
+  + digit magic (size, first bytes, entropy), refuse `FileDecryptionTag`
+  non-zero, refuse tables over 64 MiB, refuse tables that extend past the
+  file, re-read up to the TOC end when it is larger than the prefix, parse
+  and validate extents against the file size. `parse(&[u8])` copies its
+  input; a disc-loaded archive keeps only the prefix or TOC bytes, so `read`
+  on it fails with "extends past the available ... bytes" for file data
+  beyond that buffer.
+- Tests (synthetic RPF2/RPF3 archives from `test_support.rs`): 17 unit tests
+  in `rpf.rs` (big-endian, little-endian, both-orders-plausible, RPF3 hashes,
+  encrypted tags, compressed/resource entries, malformed trees/names/ranges,
+  depth limit) and 5 `boot.rs` tests (plaintext OK, encrypted TOC and file
+  tag, malformed header, 5000-entry TOC re-read, truncated and oversized
+  tables). `ps3-inspect --rpf` is checked on the GTA IV ISO failure path only
+  (the success path shares `from_disc` with the preflight tests).
 
 ### Boot preflight (`boot.rs`)
 
@@ -273,10 +291,10 @@ Honest ledger for the PS3 port. Updated continuously.
   `total_sectors`), `Skipped` when absent, `Failed` with the parse error when
   malformed. When a `.rpf` package or `EBOOT.BIN` starts in an encrypted range,
   the failure message names the range. Diagnostic only: nothing is decrypted.
-- The `RAGE packages` step uses the RPF parser (`rpf.rs`): each `.rpf` is read
-  from the start, the header, table of contents and tree are parsed, data
-  extents are checked against the file size, and the step reports version,
-  entry count and file counts. Encrypted tables/files, compressed entries,
+- The `RAGE packages` step uses the RPF parser's disc loader
+  (`RpfArchive::from_disc` in `rpf.rs`): the header, table of contents and
+  tree are parsed, data extents are checked against the file size, and the
+  step reports version, entry count and file counts. Encrypted tables/files, compressed entries,
   malformed headers/trees and data without an `RPF` + digit magic fail with
   the reason; when every package starts in an encrypted disc range, the
   failure message adds the sector-range note.

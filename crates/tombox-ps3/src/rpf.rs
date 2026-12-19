@@ -27,7 +27,8 @@
 //! first and little-endian is accepted only when the big-endian fields are
 //! implausible and the little-endian fields are plausible.
 
-use crate::{Error, Result};
+use crate::disc::DiscImage;
+use crate::{entropy, Error, Result};
 
 /// Start of the table of contents inside the archive.
 pub const TOC_START: usize = 0x800;
@@ -37,6 +38,13 @@ pub const ENTRY_SIZE: usize = 16;
 pub const HEADER_MIN: usize = 20;
 /// GTA IV header: 20 bytes plus the `FileDecryptionTag`.
 pub const HEADER_GTA_IV: usize = 24;
+/// Largest directory nesting depth (edges from the root) accepted by the
+/// tree validation. Bounds path lengths for [`RpfArchive::files`].
+pub const MAX_DEPTH: usize = 64;
+/// First read when loading a package from a disc image.
+pub const DISC_PREFIX_LEN: usize = 64 * 1024;
+/// Largest table of contents the disc loader reads.
+pub const MAX_DISC_TOC: u64 = 64 * 1024 * 1024;
 
 const DIR_FLAG: u32 = 0x8000_0000;
 const RESOURCE_FLAG: u32 = 0x8000_0000;
@@ -76,6 +84,13 @@ impl ByteOrder {
         match self {
             ByteOrder::BigEndian => "big-endian",
             ByteOrder::LittleEndian => "little-endian",
+        }
+    }
+
+    fn other(self) -> ByteOrder {
+        match self {
+            ByteOrder::BigEndian => ByteOrder::LittleEndian,
+            ByteOrder::LittleEndian => ByteOrder::BigEndian,
         }
     }
 }
@@ -132,6 +147,21 @@ fn read_u32(bytes: &[u8], off: usize, order: ByteOrder) -> u32 {
     }
 }
 
+fn header_fields(data: &[u8], order: ByteOrder) -> HeaderFields {
+    let file_encryption_tag = if data.len() >= HEADER_GTA_IV {
+        read_u32(data, 20, order)
+    } else {
+        0
+    };
+    HeaderFields {
+        toc_size: read_u32(data, 4, order),
+        entry_count: read_u32(data, 8, order),
+        unknown: read_u32(data, 12, order),
+        encryption_tag: read_u32(data, 16, order),
+        file_encryption_tag,
+    }
+}
+
 impl RpfHeader {
     /// Parse the header from the start of an archive (or a prefix of it).
     /// Returns the header even when the table of contents is encrypted, so
@@ -167,22 +197,8 @@ impl RpfHeader {
                 data.len()
             )));
         }
-        let fields = |order: ByteOrder| {
-            let file_encryption_tag = if data.len() >= HEADER_GTA_IV {
-                read_u32(data, 20, order)
-            } else {
-                0
-            };
-            HeaderFields {
-                toc_size: read_u32(data, 4, order),
-                entry_count: read_u32(data, 8, order),
-                unknown: read_u32(data, 12, order),
-                encryption_tag: read_u32(data, 16, order),
-                file_encryption_tag,
-            }
-        };
-        let be = fields(ByteOrder::BigEndian);
-        let le = fields(ByteOrder::LittleEndian);
+        let be = header_fields(data, ByteOrder::BigEndian);
+        let le = header_fields(data, ByteOrder::LittleEndian);
         let (order, chosen) = if be.plausible() {
             (ByteOrder::BigEndian, be)
         } else if le.plausible() {
@@ -195,7 +211,34 @@ impl RpfHeader {
                 le.summary()
             )));
         };
-        Ok(Self {
+        Ok(Self::from_fields(version, order, chosen))
+    }
+
+    /// Header from `data` in a specific byte order; fails when the fields are
+    /// not plausible in that order. Used to retry the other byte order when
+    /// both orders look plausible in [`RpfHeader::parse`].
+    fn parse_in_order(data: &[u8], version: RpfVersion, order: ByteOrder) -> Result<Self> {
+        if data.len() < HEADER_MIN {
+            return Err(Error::Format(format!(
+                "{} header truncated: {} bytes, need at least {HEADER_MIN}",
+                version.name(),
+                data.len()
+            )));
+        }
+        let f = header_fields(data, order);
+        if !f.plausible() {
+            return Err(Error::Format(format!(
+                "{} header fields are implausible in {} byte order: [{}]",
+                version.name(),
+                order.name(),
+                f.summary()
+            )));
+        }
+        Ok(Self::from_fields(version, order, f))
+    }
+
+    fn from_fields(version: RpfVersion, order: ByteOrder, chosen: HeaderFields) -> Self {
+        Self {
             version,
             order,
             toc_size: chosen.toc_size,
@@ -203,7 +246,7 @@ impl RpfHeader {
             unknown: chosen.unknown,
             encryption_tag: chosen.encryption_tag,
             file_encryption_tag: chosen.file_encryption_tag,
-        })
+        }
     }
 
     /// Byte offset just past the table of contents (`0x800 + toc_size`).
@@ -301,14 +344,75 @@ pub struct RpfFile<'a> {
     pub entry: &'a RpfEntry,
 }
 
-/// Parsed RPF2/RPF3 archive over a borrowed buffer that holds at least the
-/// table of contents.
+/// Parsed RPF2/RPF3 archive. Keeps the loaded bytes (at least the table of
+/// contents) so [`RpfArchive::read`] can return uncompressed binary files.
 #[derive(Debug)]
-pub struct RpfArchive<'a> {
-    data: &'a [u8],
+pub struct RpfArchive {
+    data: Vec<u8>,
     header: RpfHeader,
     entries: Vec<RpfEntry>,
     toc_end: usize,
+}
+
+/// Describe data that does not start with an RPF header: size, first bytes
+/// and entropy of the inspected prefix.
+fn describe_non_rpf(prefix: &[u8], size: u64) -> String {
+    format!(
+        "no RPF2/RPF3 header: {size} bytes, first bytes [{}], entropy {:.4} bits/byte over {} bytes",
+        prefix
+            .iter()
+            .take(4)
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        entropy(prefix),
+        prefix.len()
+    )
+}
+
+/// Read a package's header and full table of contents from a disc image.
+/// Returns the loaded bytes (the 64 KiB prefix, or a re-read up to the
+/// table-of-contents end when that is larger) and the full file size.
+fn read_disc_toc(disc: &mut DiscImage, path: &str) -> Result<(Vec<u8>, u64)> {
+    let (prefix, size) = disc.read_prefix(path, DISC_PREFIX_LEN)?;
+    if prefix.len() < 4 || &prefix[0..3] != b"RPF" || !prefix[3].is_ascii_digit() {
+        return Err(Error::Format(describe_non_rpf(&prefix, size)));
+    }
+    let header = RpfHeader::parse(&prefix)?;
+    if header.file_encryption_tag != 0 {
+        return Err(Error::Unsupported(format!(
+            "{}: file contents are encrypted (FileDecryptionTag {:#010x}): the RAGE key is not available and decryption is out of scope (CLAUDE.md rule 4)",
+            header.version.name(),
+            header.file_encryption_tag
+        )));
+    }
+    let need = header.toc_end();
+    if need > MAX_DISC_TOC {
+        return Err(Error::Format(format!(
+            "{} table of contents ({need} bytes) exceeds the {MAX_DISC_TOC}-byte limit",
+            header.version.name()
+        )));
+    }
+    if need > size {
+        return Err(Error::Format(format!(
+            "{} table of contents is truncated: need {need} bytes (0x800 + {}), file is {size} bytes",
+            header.version.name(),
+            header.toc_size
+        )));
+    }
+    let buf = if need <= prefix.len() as u64 {
+        prefix
+    } else {
+        disc.read_prefix(path, need as usize)?.0
+    };
+    if (buf.len() as u64) < need {
+        return Err(Error::Format(format!(
+            "{} table of contents is truncated: need {need} bytes, read {}",
+            header.version.name(),
+            buf.len()
+        )));
+    }
+    Ok((buf, size))
 }
 
 fn read_name(names: &[u8], off: usize, is_root: bool) -> std::result::Result<String, String> {
@@ -342,11 +446,68 @@ fn read_name(names: &[u8], off: usize, is_root: bool) -> std::result::Result<Str
     Ok(name.to_string())
 }
 
-impl<'a> RpfArchive<'a> {
+impl RpfArchive {
+    /// Load an RPF2/RPF3 package from a disc image: read the header and the
+    /// full table of contents (`DISC_PREFIX_LEN`, then a re-read up to the
+    /// TOC end; `MAX_DISC_TOC` cap), parse the tree and validate data extents
+    /// against the file size. Encrypted tables or file contents, truncated or
+    /// oversized tables and non-RPF data fail loudly.
+    pub fn from_disc(disc: &mut DiscImage, path: &str) -> Result<Self> {
+        let (buf, size) = read_disc_toc(disc, path)?;
+        let archive = Self::parse_owned(buf)?;
+        archive.validate_extents(size)?;
+        Ok(archive)
+    }
+
     /// Parse the header, table of contents and directory tree from `data`
     /// (the archive or a buffer that holds at least the table of contents).
-    pub fn parse(data: &'a [u8]) -> Result<Self> {
-        let header = RpfHeader::parse(data)?;
+    /// Keeps a copy of `data` for [`RpfArchive::read`].
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        Self::parse_owned(data.to_vec())
+    }
+
+    fn parse_owned(data: Vec<u8>) -> Result<Self> {
+        let header = RpfHeader::parse(&data)?;
+        match Self::parse_with_header(&data, header) {
+            Ok((header, entries, toc_end)) => Ok(Self {
+                data,
+                header,
+                entries,
+                toc_end,
+            }),
+            Err(first) => {
+                // Both byte orders can look plausible from the header fields
+                // (for example a little-endian archive whose sizes read as
+                // small big-endian values). Retry in the other order when its
+                // header fields are plausible and its table parses cleanly;
+                // otherwise report the first error.
+                if matches!(first, Error::Unsupported(_)) {
+                    return Err(first);
+                }
+                let alt_order = header.order.other();
+                let Ok(alt_header) = RpfHeader::parse_in_order(&data, header.version, alt_order)
+                else {
+                    return Err(first);
+                };
+                match Self::parse_with_header(&data, alt_header) {
+                    Ok((header, entries, toc_end)) => Ok(Self {
+                        data,
+                        header,
+                        entries,
+                        toc_end,
+                    }),
+                    Err(_) => Err(first),
+                }
+            }
+        }
+    }
+
+    /// Parse the table of contents, entries and tree for an already parsed
+    /// header. Returns the header, entries and table-of-contents end offset.
+    fn parse_with_header(
+        data: &[u8],
+        header: RpfHeader,
+    ) -> Result<(RpfHeader, Vec<RpfEntry>, usize)> {
         if header.encryption_tag != 0 {
             return Err(Error::Unsupported(format!(
                 "{} archive has an encrypted table of contents (tag {:#010x}): the RAGE key is not available and decryption is out of scope (CLAUDE.md rule 4)",
@@ -421,8 +582,8 @@ impl<'a> RpfArchive<'a> {
         let mut visited = vec![false; n];
         visited[0] = true;
         let mut visited_count = 1usize;
-        let mut stack: Vec<usize> = vec![0];
-        while let Some(d) = stack.pop() {
+        let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+        while let Some((d, depth)) = stack.pop() {
             let RpfEntryKind::Directory {
                 entries_index,
                 entries_count,
@@ -439,6 +600,7 @@ impl<'a> RpfArchive<'a> {
                     entries[d].name
                 )));
             }
+            let child_depth = depth + 1;
             for it in (start as usize)..(end as usize) {
                 if visited[it] {
                     return Err(Error::Format(format!(
@@ -448,8 +610,14 @@ impl<'a> RpfArchive<'a> {
                 }
                 visited[it] = true;
                 visited_count += 1;
+                if child_depth > MAX_DEPTH {
+                    return Err(Error::Format(format!(
+                        "entry {it} ({:?}) is nested {child_depth} levels deep from the root; the limit is {MAX_DEPTH}",
+                        entries[it].name
+                    )));
+                }
                 if matches!(entries[it].kind, RpfEntryKind::Directory { .. }) {
-                    stack.push(it);
+                    stack.push((it, child_depth));
                 }
             }
         }
@@ -461,12 +629,7 @@ impl<'a> RpfArchive<'a> {
             )));
         }
 
-        Ok(Self {
-            data,
-            header,
-            entries,
-            toc_end,
-        })
+        Ok((header, entries, toc_end))
     }
 
     pub fn header(&self) -> &RpfHeader {
@@ -529,66 +692,112 @@ impl<'a> RpfArchive<'a> {
     }
 
     /// Find a file by path (case-insensitive ASCII, `/` separators, leading
-    /// `/` ignored). Returns the entry index.
+    /// `/` ignored). Returns the entry index. Walks the tree directly and
+    /// does not build the full path list.
     pub fn find(&self, path: &str) -> Option<usize> {
-        let want = path.trim_start_matches('/');
-        self.files()
-            .into_iter()
-            .find(|f| f.path.eq_ignore_ascii_case(want))
-            .map(|f| f.entry.index)
+        let mut parts = path
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .peekable();
+        let mut dir = 0usize;
+        while let Some(part) = parts.next() {
+            let RpfEntryKind::Directory {
+                entries_index,
+                entries_count,
+                ..
+            } = self.entries[dir].kind
+            else {
+                return None;
+            };
+            let start = entries_index as usize;
+            let end = start + entries_count as usize;
+            let it = (start..end).find(|&i| self.entries[i].name.eq_ignore_ascii_case(part))?;
+            if parts.peek().is_none() {
+                return if self.entries[it].is_file() {
+                    Some(it)
+                } else {
+                    None
+                };
+            }
+            dir = it;
+        }
+        None
+    }
+
+    /// Validate one file entry's data range: uncompressed binary entries must
+    /// have on-disk size equal to size, and non-empty ranges must start after
+    /// the table of contents and end at or before `upper_bound`. Returns the
+    /// byte range for file entries and `None` for directories.
+    fn checked_data_range(
+        &self,
+        entry: &RpfEntry,
+        upper_bound: u64,
+        bound_desc: &str,
+    ) -> Result<Option<(usize, usize)>> {
+        let (offset, stored_size, label) = match &entry.kind {
+            RpfEntryKind::Directory { .. } => return Ok(None),
+            RpfEntryKind::Binary {
+                offset,
+                stored_size,
+                size,
+                compressed,
+            } => {
+                if !*compressed && stored_size != size {
+                    return Err(Error::Format(format!(
+                        "entry {} ({:?}): uncompressed binary entry has on-disk size {stored_size} but size {size}",
+                        entry.index, entry.name
+                    )));
+                }
+                (*offset as u64, *stored_size as u64, "data")
+            }
+            RpfEntryKind::Resource {
+                offset,
+                stored_size,
+                ..
+            } => (*offset as u64, *stored_size as u64, "resource data"),
+        };
+        let end = offset + stored_size;
+        let toc_end = self.toc_end as u64;
+        if stored_size > 0 && offset < toc_end {
+            return Err(Error::Format(format!(
+                "entry {} ({:?}): {label} range {offset:#x}..{end:#x} overlaps the table of contents (ends at {toc_end:#x})",
+                entry.index, entry.name
+            )));
+        }
+        if stored_size > 0 && end > upper_bound {
+            return Err(Error::Format(format!(
+                "entry {} ({:?}): {label} range {offset:#x}..{end:#x} extends past {bound_desc}",
+                entry.index, entry.name
+            )));
+        }
+        let overflow = || {
+            Error::Format(format!(
+                "entry {} ({:?}): data range overflows",
+                entry.index, entry.name
+            ))
+        };
+        let start = usize::try_from(offset).map_err(|_| overflow())?;
+        let end = usize::try_from(end).map_err(|_| overflow())?;
+        Ok(Some((start, end)))
     }
 
     /// Check every file entry's data range against the archive size: the
     /// range must lie after the table of contents and inside the archive.
     pub fn validate_extents(&self, archive_size: u64) -> Result<()> {
-        let toc_end = self.toc_end as u64;
+        let bound = format!("the archive size {archive_size} bytes");
         for e in &self.entries {
-            let (offset, stored_size, label) = match &e.kind {
-                RpfEntryKind::Directory { .. } => continue,
-                RpfEntryKind::Binary {
-                    offset,
-                    stored_size,
-                    size,
-                    compressed,
-                } => {
-                    if !*compressed && stored_size != size {
-                        return Err(Error::Format(format!(
-                            "entry {} ({:?}): uncompressed binary entry has on-disk size {stored_size} but size {size}",
-                            e.index, e.name
-                        )));
-                    }
-                    (*offset as u64, *stored_size as u64, "data")
-                }
-                RpfEntryKind::Resource {
-                    offset,
-                    stored_size,
-                    ..
-                } => (*offset as u64, *stored_size as u64, "resource data"),
-            };
-            if stored_size == 0 {
-                continue;
-            }
-            let end = offset + stored_size;
-            if offset < toc_end {
-                return Err(Error::Format(format!(
-                    "entry {} ({:?}): {label} range {offset:#x}..{end:#x} overlaps the table of contents (ends at {toc_end:#x})",
-                    e.index, e.name
-                )));
-            }
-            if end > archive_size {
-                return Err(Error::Format(format!(
-                    "entry {} ({:?}): {label} range {offset:#x}..{end:#x} extends past the archive size {archive_size} bytes",
-                    e.index, e.name
-                )));
-            }
+            self.checked_data_range(e, archive_size, &bound)?;
         }
         Ok(())
     }
 
     /// Read an uncompressed, unencrypted binary file entry's bytes from the
-    /// parsed buffer. Compressed entries, resource entries and files in an
-    /// archive with a non-zero `FileDecryptionTag` fail loudly.
-    pub fn read(&self, entry: &RpfEntry) -> Result<&'a [u8]> {
+    /// loaded buffer. Compressed entries, resource entries and files in an
+    /// archive with a non-zero `FileDecryptionTag` fail loudly. For archives
+    /// loaded with [`RpfArchive::from_disc`], only bytes inside the loaded
+    /// table-of-contents buffer are available.
+    pub fn read(&self, entry: &RpfEntry) -> Result<&[u8]> {
         match &entry.kind {
             RpfEntryKind::Directory { .. } => Err(Error::Format(format!(
                 "entry {} ({:?}) is a directory, not a file",
@@ -599,10 +808,10 @@ impl<'a> RpfArchive<'a> {
                 entry.index, entry.name
             ))),
             RpfEntryKind::Binary {
-                offset,
+                compressed,
                 stored_size,
                 size,
-                compressed,
+                ..
             } => {
                 if self.header.file_encryption_tag != 0 {
                     return Err(Error::Unsupported(format!(
@@ -619,40 +828,23 @@ impl<'a> RpfArchive<'a> {
                         entry.index, entry.name
                     )));
                 }
-                if stored_size != size {
-                    return Err(Error::Format(format!(
-                        "entry {} ({:?}): uncompressed binary entry has on-disk size {stored_size} but size {size}",
+                let bound = format!(
+                    "the available {} bytes (truncated archive or prefix; pass at least the whole archive)",
+                    self.data.len()
+                );
+                match self.checked_data_range(entry, self.data.len() as u64, &bound)? {
+                    Some((start, end)) => Ok(&self.data[start..end]),
+                    None => Err(Error::Format(format!(
+                        "entry {} ({:?}) is not a file with data",
                         entry.index, entry.name
-                    )));
+                    ))),
                 }
-                let start = *offset as usize;
-                let end = start.checked_add(*stored_size as usize).ok_or_else(|| {
-                    Error::Format(format!(
-                        "entry {} ({:?}): data range overflows",
-                        entry.index, entry.name
-                    ))
-                })?;
-                if *stored_size > 0 && start < self.toc_end {
-                    return Err(Error::Format(format!(
-                        "entry {} ({:?}): data range {start:#x}..{end:#x} overlaps the table of contents (ends at {:#x})",
-                        entry.index, entry.name, self.toc_end
-                    )));
-                }
-                if end > self.data.len() {
-                    return Err(Error::Format(format!(
-                        "entry {} ({:?}): data range {start:#x}..{end:#x} is outside the available {} bytes (truncated archive or prefix; pass at least the whole archive)",
-                        entry.index,
-                        entry.name,
-                        self.data.len()
-                    )));
-                }
-                Ok(&self.data[start..end])
             }
         }
     }
 
     /// Read a file by path (see [`RpfArchive::find`]).
-    pub fn read_path(&self, path: &str) -> Result<&'a [u8]> {
+    pub fn read_path(&self, path: &str) -> Result<&[u8]> {
         let idx = self
             .find(path)
             .ok_or_else(|| Error::Format(format!("no file {path:?} in the RPF archive")))?;
@@ -1029,7 +1221,7 @@ mod tests {
         // Parsing a prefix that stops at the TOC end: read gives a clear error.
         let arc3 = RpfArchive::parse(&bytes[..0x1000]).unwrap();
         let err = arc3.read(arc3.entry(1).unwrap()).unwrap_err().to_string();
-        assert!(err.contains("outside the available 4096 bytes"), "{err}");
+        assert!(err.contains("extends past the available 4096 bytes"), "{err}");
         assert!(err.contains("truncated archive or prefix"), "{err}");
         // Uncompressed entry whose on-disk size differs from its size.
         let mut mismatch = bytes.clone();
@@ -1039,5 +1231,71 @@ mod tests {
         assert!(err.contains("on-disk size 9 but size 10"), "{err}");
         let err = arc4.read(arc4.entry(1).unwrap()).unwrap_err().to_string();
         assert!(err.contains("on-disk size 9 but size 10"), "{err}");
+    }
+
+    #[test]
+    fn detects_little_endian_when_both_byte_orders_are_plausible() {
+        // 65,536 entries and a 0x140000-byte TOC in little-endian read as
+        // 256 entries and a 0x1400-byte TOC in big-endian, so both header
+        // interpretations pass the plausibility check. The big-endian tree is
+        // invalid (root entry 0 is not a directory), so the parser must retry
+        // in little-endian order.
+        let n = 65_536u32;
+        let toc_size = 0x14_0000usize;
+        let names = b"root\0a\0";
+        assert!(n as usize * 16 + names.len() <= toc_size);
+        let mut bytes = vec![0u8; TOC_START + toc_size];
+        bytes[0..4].copy_from_slice(b"RPF2");
+        bytes[4..8].copy_from_slice(&(toc_size as u32).to_le_bytes());
+        bytes[8..12].copy_from_slice(&n.to_le_bytes());
+        let put = |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        // Root directory: name "root", children 1..n (65,535 files).
+        put(&mut bytes, TOC_START, 0);
+        put(&mut bytes, TOC_START + 8, 0x8000_0000 | 1);
+        put(&mut bytes, TOC_START + 12, n - 1);
+        for i in 1..n as usize {
+            put(&mut bytes, TOC_START + i * 16, 5); // name "a"
+        }
+        bytes[TOC_START + n as usize * 16..TOC_START + n as usize * 16 + names.len()]
+            .copy_from_slice(names);
+
+        // Both orders are plausible from the header fields alone.
+        let be = RpfHeader::parse_in_order(&bytes, RpfVersion::Rpf2, ByteOrder::BigEndian).unwrap();
+        assert_eq!(be.entry_count, 256);
+        assert_eq!(be.toc_size, 0x1400);
+        let header = RpfHeader::parse(&bytes).unwrap();
+        assert_eq!(header.order, ByteOrder::BigEndian); // first guess only
+
+        let arc = RpfArchive::parse(&bytes).unwrap();
+        assert_eq!(arc.header().order, ByteOrder::LittleEndian);
+        assert_eq!(arc.entries().len(), n as usize);
+        assert_eq!(arc.root().name, "root");
+        let files = arc.files();
+        assert_eq!(files.len(), n as usize - 1);
+        assert_eq!(files[0].path, "a");
+        assert_eq!(arc.find("a"), Some(1));
+        assert!(arc.find("root").is_none()); // directories are not files
+        arc.validate_extents(bytes.len() as u64).unwrap();
+    }
+
+    #[test]
+    fn rejects_directory_chains_deeper_than_the_limit() {
+        // 63 nested directories plus a file: the file sits 64 levels below
+        // the root, which is the allowed maximum.
+        let shallow_dirs = vec!["d"; 63].join("/");
+        let ok_path = format!("{shallow_dirs}/f.bin");
+        let ok_bytes = rpf2_archive(&[(ok_path.as_str(), b"x")]);
+        let arc = RpfArchive::parse(&ok_bytes).unwrap();
+        assert_eq!(arc.files()[0].path.split('/').count(), 64);
+        assert_eq!(arc.read_path(&ok_path).unwrap(), b"x");
+
+        // 64 nested directories put the file 65 levels below the root.
+        let deep_path = format!("{}/f.bin", vec!["d"; 64].join("/"));
+        let deep_bytes = rpf2_archive(&[(deep_path.as_str(), b"x")]);
+        let err = RpfArchive::parse(&deep_bytes).unwrap_err().to_string();
+        assert!(
+            err.contains("is nested 65 levels deep from the root; the limit is 64"),
+            "{err}"
+        );
     }
 }

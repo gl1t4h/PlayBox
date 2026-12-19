@@ -47,7 +47,7 @@ PS3 port.
   `<vp|fp>-<sha256>.glsl` + `manifest.txt`), RAGE package parser (`rpf.rs`:
   plaintext RPF2/RPF3 header, table of contents, directory tree, data extent
   checks and uncompressed binary files; no decryption or decompression),
-  fail-loud boot preflight. 114 unit tests and 4 integration tests pass.
+  fail-loud boot preflight. 118 unit tests and 4 integration tests pass.
 - `ps3-inspect`, `ps3-boot` and `ps3-run` binaries.
 - `crates/tombox-launcher`: Windows launcher (`playbox-launcher.exe`, eframe
   GUI + headless flags) with a saved game folder, `.iso` list, "Compile

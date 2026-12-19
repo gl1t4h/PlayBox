@@ -6,7 +6,7 @@
 
 use std::process::ExitCode;
 use tombox_ps3::{
-    entropy, DiscImage, ElfFile, ParamSfo, RpfArchive, RpfEntryKind, RpfHeader, SelfFile, SfoValue,
+    entropy, DiscImage, ElfFile, ParamSfo, RpfArchive, RpfEntryKind, SelfFile, SfoValue,
 };
 
 fn print_help() {
@@ -107,92 +107,47 @@ fn main() -> ExitCode {
     }
 
     if let Some(rp) = &rpf_path {
-        let (prefix, size) = match disc.read_prefix(rp, 64 * 1024) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("{rp}: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let header = match RpfHeader::parse(&prefix) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("{rp}: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        println!("RPF: {}", header.describe());
-        if header.file_encryption_tag != 0 {
-            eprintln!(
-                "{rp}: file contents are encrypted (FileDecryptionTag {:#010x}): the RAGE key is not available and decryption is out of scope (CLAUDE.md rule 4)",
-                header.file_encryption_tag
-            );
-            return ExitCode::FAILURE;
-        }
-        let need = header.toc_end();
-        if need > size {
-            eprintln!(
-                "{rp}: {} table of contents is truncated: need {need} bytes, file is {size} bytes",
-                header.version.name()
-            );
-            return ExitCode::FAILURE;
-        }
-        if need > 64 * 1024 * 1024 {
-            eprintln!(
-                "{rp}: table of contents ({need} bytes) exceeds the 64 MiB limit"
-            );
-            return ExitCode::FAILURE;
-        }
-        let buf = if need <= prefix.len() as u64 {
-            prefix
-        } else {
-            match disc.read_prefix(rp, need as usize) {
-                Ok((b, _)) => b,
-                Err(e) => {
-                    eprintln!("{rp}: {e}");
-                    return ExitCode::FAILURE;
+        match RpfArchive::from_disc(&mut disc, rp) {
+            Ok(archive) => {
+                let files = archive.files();
+                println!("RPF: {}", archive.header().describe());
+                println!(
+                    "  {} entries, {} file(s):",
+                    archive.entries().len(),
+                    files.len()
+                );
+                for f in &files {
+                    match &f.entry.kind {
+                        RpfEntryKind::Binary {
+                            offset,
+                            stored_size,
+                            size,
+                            compressed,
+                        } => println!(
+                            "  [{}] {} ({}{} bytes, {} bytes uncompressed, offset {:#x})",
+                            f.entry.index,
+                            f.path,
+                            if *compressed { "compressed, " } else { "" },
+                            stored_size,
+                            size,
+                            offset
+                        ),
+                        RpfEntryKind::Resource {
+                            offset,
+                            stored_size,
+                            resource_type,
+                            flags,
+                        } => println!(
+                            "  [{}] {} (resource, {} bytes, offset {:#x}, type {:#04x}, flags {:#x})",
+                            f.entry.index, f.path, stored_size, offset, resource_type, flags
+                        ),
+                        RpfEntryKind::Directory { .. } => {}
+                    }
                 }
             }
-        };
-        let archive = match RpfArchive::parse(&buf) {
-            Ok(a) => a,
             Err(e) => {
                 eprintln!("{rp}: {e}");
                 return ExitCode::FAILURE;
-            }
-        };
-        if let Err(e) = archive.validate_extents(size) {
-            eprintln!("{rp}: {e}");
-            return ExitCode::FAILURE;
-        }
-        let files = archive.files();
-        println!("  {} entries, {} file(s):", archive.entries().len(), files.len());
-        for f in &files {
-            match &f.entry.kind {
-                RpfEntryKind::Binary {
-                    offset,
-                    stored_size,
-                    size,
-                    compressed,
-                } => println!(
-                    "  [{}] {} ({}{} bytes, {} bytes uncompressed, offset {:#x})",
-                    f.entry.index,
-                    f.path,
-                    if *compressed { "compressed, " } else { "" },
-                    stored_size,
-                    size,
-                    offset
-                ),
-                RpfEntryKind::Resource {
-                    offset,
-                    stored_size,
-                    resource_type,
-                    flags,
-                } => println!(
-                    "  [{}] {} (resource, {} bytes, offset {:#x}, type {:#04x}, flags {:#x})",
-                    f.entry.index, f.path, stored_size, offset, resource_type, flags
-                ),
-                RpfEntryKind::Directory { .. } => {}
             }
         }
     }
@@ -382,7 +337,7 @@ fn main() -> ExitCode {
         }
     }
 
-    if !tree && !sfo_flag && !eboot_flag && file_path.is_none() {
+    if !tree && !sfo_flag && !eboot_flag && file_path.is_none() && rpf_path.is_none() {
         match disc
             .read_file("PS3_GAME/PARAM.SFO", 1 << 20)
             .and_then(|b| ParamSfo::parse(&b))

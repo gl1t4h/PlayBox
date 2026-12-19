@@ -603,20 +603,25 @@ image.
   name hashes, directory tree (single tree from root entry 0; cycle, shared
   child, orphan and out-of-range checks), data extent validation against the
   archive size and uncompressed unencrypted binary files. Big-endian (PS3) is
-  tried first, little-endian (PC) accepted when big-endian is implausible.
+  tried first, little-endian (PC) accepted when big-endian is implausible,
+  with a retry in the other order when both header readings are plausible.
   Encrypted TOC, `FileDecryptionTag` non-zero, compressed entries, RAGE
   resource entries, RPF0/1/4+ and malformed data fail loudly. Nothing is
-  decrypted or decompressed. 15 unit tests.
+  decrypted or decompressed. Directory nesting is capped at 64 levels; `find`
+  walks the tree directly; one range-check helper serves `validate_extents`
+  and `read`. `RpfArchive::from_disc` is the single disc loader: 64 KiB
+  prefix, re-read up to the TOC end (64 MiB cap), file-encryption-tag refusal,
+  truncation checks, parse, extent check against the file size. 17 unit tests.
 - `test_support.rs`: synthetic plaintext RPF2 (big-endian and little-endian)
   and RPF3 archive builder.
 - `boot.rs`: the `RAGE packages` step now parses each `.rpf` with
-  `RpfHeader`/`RpfArchive` (`inspect_rpf`: 64 KiB prefix, re-read up to TOC end
-  with a 64 MiB cap, extent check against the file size) and reports version,
-  entry count and file counts; encrypted or malformed packages show the parse
-  reason. 3 new tests (plaintext RPF2 OK, encrypted TOC and `FileDecryptionTag`
-  failures, malformed header failure).
+  `RpfArchive::from_disc` and reports version, entry count and file counts;
+  encrypted or malformed packages show the parse reason. 5 new tests
+  (plaintext RPF2 OK, encrypted TOC and `FileDecryptionTag` failures,
+  malformed header, 5000-entry TOC re-read, truncated and oversized tables).
 - `bin/ps3-inspect.rs`: `--rpf <disc-path>` parses and lists an RPF2/RPF3
-  package on a disc image.
+  package on a disc image through the same loader; the default-mode check now
+  includes `rpf_path.is_none()`, so `--rpf` alone prints no SFO/USRDIR dump.
 - `lib.rs`: `rpf` module and re-exports. `shaders.rs`: error text now says
   `.rpf` packages are not scanned yet because shader precompilation does not
   read package contents (not because RPF parsing is missing).
@@ -627,29 +632,53 @@ image.
 
 ### Commands and results
 
-- `cargo test --release --workspace --locked` → passes (tombox-ps3 114 unit + 4
+- `cargo test --release --workspace --locked` → passes (tombox-ps3 118 unit + 4
   integration; tombox-launcher 10 unit).
 - `ps3-boot <GTA IV ISO>` → exit 1, 2 blockers. RAGE step:
   `[FAIL] RAGE packages: 38 package(s) under PS3_GAME/USRDIR; 0 with a valid
-  RPF table; 38 without: audio.rpf: 2553856 bytes, first bytes [19 34 22 9e],
-  entropy 7.9974 over 65536 bytes: no RPF2/RPF3 header; ...` plus the existing
-  encrypted-sector-range note ending `... decryption is out of scope (CLAUDE.md
-  rule 4)`.
+  RPF table; 38 without: audio.rpf: no RPF2/RPF3 header: 2553856 bytes, first
+  bytes [19 34 22 9e], entropy 7.9974 bits/byte over 65536 bytes; ...` plus the
+  existing encrypted-sector-range note ending `... decryption is out of scope
+  (CLAUDE.md rule 4)`.
 - `ps3-inspect <GTA IV ISO> --rpf PS3_GAME/USRDIR/ps3.rpf` → exit 1:
-  `PS3_GAME/USRDIR/ps3.rpf: not an RPF archive: first bytes [b6 49 af c9]`.
+  `PS3_GAME/USRDIR/ps3.rpf: no RPF2/RPF3 header: 63035392 bytes, first bytes
+  [b6 49 af c9], entropy 7.9973 bits/byte over 65536 bytes`.
 - `playbox-launcher --compile-shaders <GTA IV ISO>` → exit 1, message ends
   `.rpf packages are not scanned (shader precompilation does not read RPF
   package contents yet)`.
 - `playbox-launcher --launch <GTA IV ISO>` → `Game cannot start: 2 blocker(s).`,
   `Launch outcome: PreflightBlocked(2)`, exit 1.
-- `./tools/build-launcher-msi.sh` → exit 0; exe 13,281,432 bytes (SHA-256
-  `0218de0d2b664f45ac5cc2b07c45360f9c4d406de3ab268fd0715426827f8a09`), MSI
+- `./tools/build-launcher-msi.sh` → exit 0; exe 13,285,528 bytes (SHA-256
+  `00271fc3228254277c331c5d4708507723669fbaf3dca4f154df82444ee9f4c8`), MSI
   4,587,520 bytes (SHA-256
-  `70be826db2d92c653ede5fd6d3685fcf5ff793ac6f79e02ca4ff2e547d5987b1`); both
+  `0dd3f50793ee58af0689882c13446a1259a37101ece7cee0be849b72b59c2564`); both
   verified by `signtool verify /pa /v` with 0 errors and 0 warnings. Replaced
   the `v0.1.0` release asset with the new signed MSI and updated the release
   notes; copied the new signed exe to
   `C:/Users/shyew/Downloads/PlayBox/launcher/playbox-launcher.exe`.
+
+### Audit fixes (review of the first parser commit a0868fa)
+
+- `ps3-inspect.rs`: the default-mode check now includes `rpf_path.is_none()`;
+  `--rpf` uses `RpfArchive::from_disc` instead of a duplicated read/parse
+  pipeline.
+- `rpf.rs`: byte-order detection retries the other order when both header
+  readings are plausible and the first table parse fails (test:
+  65,536-entry little-endian archive); directory nesting is capped at 64
+  levels (test: 63 levels OK, 65 levels rejected); `find` walks the tree
+  directly; `checked_data_range` owns the range checks shared by
+  `validate_extents` and `read`; `from_disc` is the shared disc loader.
+- `boot.rs`: `inspect_rpf` calls `RpfArchive::from_disc`; two new tests cover a
+  5000-entry TOC re-read (82,064 bytes > 64 KiB) and truncated (128 KiB) and
+  oversized (80 MiB) TOC failures.
+- Docs record the unresolved directory `entries_count` mask conflict (30 bits
+  in Swage/`rage-rpf`, 28 bits in FusionFix) and that `from_disc` keeps only
+  the prefix/TOC buffer for `read`.
+- Re-ran after the fixes: `cargo test --release --workspace --locked` passes
+  (tombox-ps3 118 unit + 4 integration; tombox-launcher 10); `ps3-boot` exit 1
+  with 2 blockers; `ps3-inspect --rpf` exit 1; `playbox-launcher --launch`
+  `PreflightBlocked(2)` exit 1; `--compile-shaders` exit 1 with the same
+  message; MSI rebuilt, signed and uploaded as listed above.
 
 ### Remaining gaps
 
