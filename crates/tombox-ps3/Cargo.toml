@@ -2,7 +2,7 @@
 name = "tombox-ps3"
 version = "0.1.0"
 edition = "2021"
-description = "PlayStation 3 port foundation: PS3 disc image (UDF/ISO9660), PARAM.SFO, ELF64 PPC64 and SELF inspection, Cell PPE interpreter, and fail-loud boot preflight. Zero dependencies."
+description = "PlayStation 3 port foundation: PS3 disc image (UDF/ISO9660), PARAM.SFO, ELF64 PPC64 and SELF parsing/decryption, Cell PPE interpreter, and fail-loud boot preflight. Zero dependencies."
 license = "MIT OR Apache-2.0"
 
 [lib]

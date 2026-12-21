@@ -10,6 +10,11 @@ pub const EM_PPC64: u16 = 21;
 pub const ET_EXEC: u16 = 2;
 pub const ET_DYN: u16 = 3;
 pub const PT_LOAD: u32 = 1;
+pub const PT_TLS: u32 = 7;
+/// PS3 process parameter segment (`0x6000_0001`).
+pub const PT_PROC_PARAM: u32 = 0x6000_0001;
+/// PS3 process PRX parameter segment (`sys_proc_prx_param`, `0x6000_0002`).
+pub const PT_PROC_PRX_PARAM: u32 = 0x6000_0002;
 
 fn slice<'a>(b: &'a [u8], off: usize, len: usize) -> Result<&'a [u8]> {
     b.get(off..off.checked_add(len).ok_or_else(|| Error::Format("ELF offset overflow".into()))?)
@@ -165,8 +170,10 @@ impl ProgramHeader {
             3 => "PT_INTERP",
             4 => "PT_NOTE",
             6 => "PT_PHDR",
-            7 => "PT_TLS",
+            PT_TLS => "PT_TLS",
             0x6000_0000 => "PT_SCE_RELA",
+            PT_PROC_PARAM => "PT_PROC_PARAM",
+            PT_PROC_PRX_PARAM => "PT_PROC_PRX_PARAM",
             0x6100_0000 => "PT_SCE_DYNLIBDATA",
             0x6100_0001 => "PT_SCE_PROCESS_PARAM",
             0x6100_0002 => "PT_SCE_MODULE_PARAM",

@@ -5,22 +5,27 @@
 //! separate ISA, and its GPU is the RSX. This crate starts the PS3 port at the
 //! boundary that can be established from evidence:
 //!
-//! * [`crypto`] — AES-128/256, CBC and the GTA IV RAGE block cipher
-//!   (zero dependencies, FIPS-197 / NIST test vectors).
+//! * [`crypto`] — AES-128/256, CBC, AES-128-CTR and the GTA IV RAGE block
+//!   cipher (zero dependencies, FIPS-197 / NIST test vectors).
 //! * [`disc`] — read PS3 disc images (UDF 2.50 hybrid, ISO9660 fallback) and
 //!   decrypt encrypted disc sectors with a supplied per-disc key.
 //! * [`sfo`] — parse `PARAM.SFO`.
 //! * [`elf`] — parse ELF64 big-endian PowerPC64 executables.
-//! * [`self_file`] — parse the PS3 SELF wrapper (payload decryption is not
-//!   implemented yet).
+//! * [`self_file`] — parse the PS3 SELF wrapper, decrypt metadata and
+//!   encrypted segments (built-in APP loader key revision `0x0001`) and
+//!   inflate zlib-compressed segments.
 //! * [`boot`] — fail-loud boot preflight: name the missing platform layer
 //!   instead of pretending a game can run.
 //! * [`ppc`] — Cell PPE interpreter (64-bit big-endian PowerPC) for plain
-//!   ELF64 PPC64 code. Unsupported instructions fail loudly.
+//!   ELF64 PPC64 code. Unsupported instructions and PRX imports fail loudly.
+//! * [`spu`] — Cell SPU interpreter subset and SPURS task execution.
+//! * [`imports`] — PS3 `sys_proc_prx_param` PRX import parser and HLE import
+//!   descriptor metadata.
 //! * [`lv2`] — LV2 syscall subset (process id/exit, TTY write, time, sleeps,
 //!   user memory allocation). Other syscalls fail loudly.
-//! * [`exec`] — game execution: load `EBOOT.BIN` (plain ELF or plaintext
-//!   SELF) from a disc image and run it until exit or the step limit.
+//! * [`exec`] — game execution: load `EBOOT.BIN` (plain ELF or SELF, with
+//!   encrypted segments decrypted) from a disc image and run it until exit or
+//!   the step limit.
 //! * [`rsx`] — CgBinaryProgram (RSX vertex/fragment microcode) parser and
 //!   GLSL 330 translator for the documented opcode subset.
 //! * [`shaders`] — RSX shader precompilation: scan a disc for CgBinaryProgram
@@ -36,12 +41,14 @@ pub mod crypto;
 pub mod disc;
 pub mod elf;
 pub mod exec;
+pub mod imports;
 pub mod lv2;
 pub mod ppc;
 pub mod rpf;
 pub mod rsx;
 pub mod self_file;
 pub mod shaders;
+pub mod spu;
 mod inflate;
 mod sha256;
 #[cfg(test)]
@@ -50,12 +57,15 @@ pub mod sfo;
 
 pub use disc::{DiscImage, DiscKey, DiscRegions, Entry, Extent, FileInfo, FsKind};
 pub use elf::{ElfFile, ElfHeader, ProgramHeader, SectionHeader};
-pub use exec::{run_bytes, run_disc, RunReport, RunStop};
+pub use exec::{run_bytes, run_disc, run_disc_with_key, RunReport, RunStop};
 pub use lv2::Lv2;
 pub use ppc::{Memory, Ppc64};
 pub use rpf::{ByteOrder, RpfArchive, RpfEntry, RpfEntryKind, RpfFile, RpfHeader, RpfVersion};
 pub use rsx::{CgShader, ShaderKind, TranslatedShader};
-pub use self_file::{SceHeader, SegmentInfo, SelfFile, SelfHeader};
+pub use self_file::{
+    AppInfo, MetadataHeader, MetadataInfo, MetadataSection, SceHeader, SegmentInfo, SelfFile,
+    SelfHeader, SelfMetadata, SelfPayload,
+};
 pub use sfo::{ParamSfo, SfoEntry, SfoValue};
 pub use shaders::PrecompileReport;
 

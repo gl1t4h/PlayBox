@@ -763,3 +763,1352 @@ image.
   without key exit 1; launcher `--launch --dkey` `PreflightBlocked(1)`,
   without key `PreflightBlocked(2)`; MSI rebuilt/signed and release updated
   again with the hashes above.
+
+
+### SELF segment decryption and ELF payload loading (2026-12-19)
+
+- `crypto.rs`: added `Aes128::ctr_apply` (AES-128-CTR, 128-bit big-endian
+  counter increment after each block, trailing partial block) and
+  `Aes256::encrypt_cbc`/`decrypt_cbc`; CBC code shared through helper
+  functions. NIST SP 800-38A tests: F.5.1 CTR-AES128 (4 blocks + partial tail
+  + round trip) and F.2.5 CBC-AES256 (2 blocks).
+- `self_file.rs`: now parses application info (`auth_id`, `vendor_id`,
+  `self_type`, `version`, `padding`), fixes section-header parsing to resolve
+  SHDR string-table offsets against `header_len` (SELF offset = `header_len +
+  ELF offset`; retail EBOOT names are not valid plaintext names and decode
+  lossily), and implements SELF decryption:
+  - loader key selection: public APP loader ERK/RIV for self type 4 (APP),
+    key revision `0x0001` (published constants from RPCS3/scetool/psdevwiki);
+    any other self type or key revision fails with an unsupported error;
+  - metadata info (`0x20 + metadata_offset`, 64 bytes) decrypted with
+    AES-256-CBC; key/IV zero padding checked (non-zero fails loudly);
+  - metadata headers (`0x20 + metadata_offset + 0x40`..`header_len`)
+    decrypted with AES-128-CTR; parses `MetadataHeader`, `MetadataSection`
+    entries and the key/IV table with bounds checks and key/IV index checks;
+  - program sections (`section_type == 2`) mapped by `program_idx`; duplicate
+    or out-of-range indices fail; `encrypted == 3` AES-128-CTR decrypt,
+    `encrypted == 1` plain, other flags fail; `compressed == 2` zlib to
+    exactly `p_filesz` (256 MiB cap), `compressed == 1` plain; every
+    `PT_LOAD` with `p_filesz > 0` must have a program section;
+  - debug SELF (`0x8000`) copies stored segments from the segment-info table
+    and inflates zlib when needed;
+  - returns `SelfPayload` with metadata, segment bytes, and decrypted/inflated
+    counts. No signature/SHA-1/HMAC verification (documented).
+- `ppc.rs`: `Ppc64::load_self` parses SELF, decrypts payload and loads via
+  new `pub(crate) load_self_payload` (reuses decrypted payload); ET_DYN error
+  wording covers non-plain executables.
+- `exec.rs`: `load_executable` handles SELF through `SelfFile` +
+  `load_self_payload`, reports encrypted/inflated segment counts; new
+  `run_disc_with_key(iso, key, max_steps)` (decrypts disc sectors via
+  `DiscImage::open_with_key`); `run_disc` calls it with `None`; exported from
+  `lib.rs`. Tests: encrypted SELF, encrypted+zlib SELF, and encrypted synthetic
+  ISO with encrypted zlib SELF EBOOT read with key (and failure without key).
+- `test_support.rs`: `wrap_encrypted_self(elf, compress)` builds a retail-like
+  SELF v2 with APP rev 1 app info, encrypted metadata info, AES-128-CTR
+  metadata headers/section/keys, and an AES-128-CTR encrypted program section
+  (optionally one stored DEFLATE block in a zlib stream).
+- `boot.rs`: EBOOT step reads the full file (64 MiB loader limit), parses
+  SELF, decrypts/inflates segments, loads the ELF payload via
+  `Ppc64::load_self_payload`, reports type/section counts, metadata
+  sections/keys, decrypted/inflated segment counts and mapped bytes, fails
+  loudly with the real decrypt/load error; ET_DYN payloads decrypt but are not
+  loaded; execution backend wording updated. Tests: encrypted+zlib SELF EBOOT
+  preflight Ok + loaded; unsupported key revision fails and skips execution
+  backend.
+- `ps3-inspect --eboot`: reads full EBOOT (64 MiB limit), prints app info,
+  section headers, decrypted metadata sections/keys and payload status, exits
+  failure on decrypt error. `ps3-run`: accepts SELF files as well as ELF
+  (`Ppc64::load_self`).
+- Launcher: passes the parsed disc key to `run_disc_with_key`; UI startup
+  notice and Disc key label updated. `installer/notice.rtf` and
+  `crates/tombox-ps3/Cargo.toml` description updated. Docs updated: README,
+  CLAUDE.md, COMPATIBILITY, ARCHITECTURE, TECHNICAL_DEBT, PS3_RESEARCH,
+  GTA_IV_ANALYSIS, DECISIONS (PS3-ADR-013, ADR-012 update) and this log.
+- Real GTA IV EBOOT observations (extracted locally to temp only, never
+  committed): SELF v2, key revision 0x0001, APP (4); 32 section headers parse
+  structurally (SHDR names are not valid plaintext names in the retail file
+  and decode lossily); metadata decrypted to 7 sections / 52 keys; sections
+  0-4 program sections (`encrypted=3`, `compressed=1`; sizes `0x1074c48`,
+  `0x11a17c`, 0, 0, 0); section 5 type 3 plain (`program_idx=30`, size
+  `0x1bca`); section 6 type 1 plain (0x800-byte section header table); 5
+  encrypted segments decrypted, 0 zlib-compressed; ELF payload loaded at
+  entry `0x10e6e20` (28,459,008 bytes mapped = `0x1b24000` including the
+  1 MiB stack). Entry `0x10e6e20` is a PS3 ELFv1 OPD descriptor in a
+  non-executable `PT_LOAD` segment: `{u32 code = 0x10230, u32 TOC =
+  0x113b270}`; the loader resolves it to PC `0x10230` and r2 `0x113b270`.
+- OPD entry fix and follow-up tests: `Ppc64::load_parsed` resolves a PS3
+  ELFv1 OPD entry descriptor (`u32` code, `u32` TOC) when `e_entry` lies in a
+  non-executable `PT_LOAD` segment and sets PC/r2; direct entries in
+  executable segments keep the old behavior. Fixed unchecked `elf_off + 64`
+  in `SelfFile::parse` (now `checked_add`). Added synthetic tests for OPD
+  entry resolution (plain ELF and encrypted+zlib SELF), malformed SELF ELF
+  offset overflow, invalid metadata section fields (key index, program index,
+  encryption/compression flags, missing program section, section-count
+  overflow), zlib `p_filesz` mismatch, debug plaintext/compressed payloads
+  and SHDR `header_len` base. `test_support.rs` added
+  `wrap_compressed_plain_self`.
+- Documentation corrected: retail EBOOT SHDR names are stripped/not valid
+  plaintext (section header parsing is best-effort; names are decoded
+  lossily); the earlier claim that the first instruction was unsupported was
+  an entry/OPD bug, not an interpreter gap; docs now state the observed
+  38-instruction run and unmapped read at `0x39800000`.
+
+### Commands and results (SELF decryption)
+
+- `cargo test --release --workspace --locked` -> exit 0 (tombox-ps3 148 unit
+  + 4 integration; tombox-launcher 11).
+- `ps3-boot <GTA IV ISO> --dkey 80004375BD894862186281CA9305C377` -> exit 0,
+  `RESULT: preflight passed`; EBOOT step: `SELF metadata decrypted (7
+  section(s), 52 key(s)); 5 encrypted segment(s) decrypted with the built-in
+  APP key revision 0x0001; 0 zlib-compressed segment(s) inflated; ELF payload
+  loaded (0x1b24000 bytes mapped)`; execution backend step Ok. Without the
+  key: exit 1, 2 blockers (RAGE packages, EBOOT.BIN), same as before.
+- `ps3-inspect <GTA IV ISO> --eboot --dkey ...` -> exit 0; prints 32 section
+  headers, `metadata: decrypted, 7 section(s), 52 key(s)`, all 7 sections and
+  `payload: decrypted (5 encrypted segment(s) decrypted, 0 zlib-compressed
+  segment(s) inflated)`.
+- `ps3-run <temp EBOOT> --max-steps 0` -> exit 0, `loaded ...: entry
+  0x10230, 28459008 bytes mapped`, 0 instructions, PC `0x10230`, r2
+  `0x113b270`.
+- `ps3-run <temp EBOOT>` -> exit 1, `execution stopped at PC 0x39800000 after
+  38 instruction(s): execution error: unmapped memory read at 0x39800000`.
+- `playbox-launcher --launch <GTA IV ISO> --dkey ...` -> preflight passed;
+  `Game execution failed: execution error: unmapped memory read at
+  0x39800000`; `Launch outcome: ExecutionFailed("execution error: unmapped
+  memory read at 0x39800000")`; exit 1. Only 38 real instructions execute;
+  MSI/release assets were not rebuilt in this change.
+
+---
+
+## 2026-12-19 — Trace 0x39800000; ET_EXEC PRX imports and minimal startup HLE
+
+### Diagnosis
+
+- Traced the first 38 instructions of the real decrypted GTA IV `EBOOT.BIN`:
+  entry OPD `0x10e6e20` -> PC `0x10230` / TOC `0x113b270`; `0x10230` calls
+  `0x10350`;   `0x10350` calls import stub `0xe7736c` (return `0x103a8`) with
+  the PT_TLS descriptor. The trampoline at `0xe7736c` loads unresolved slot
+  `0x1093c08` into r12 (the slot held the stub's own address `0xe7736c`),
+  stores r2 at `0x28(r1)`, loads the two words at `0xe7736c` into r0
+  (`0x39800000`) and r2 (`0x658c0109`), executes `mtctr r0; bctr`, and fetches
+  from unmapped `0x39800000`. The full 38-step trace is recorded in
+  `docs/GTA_IV_ANALYSIS.md`. `0x39800000` was the first word (`li r12,0`) of the stub
+  code. The slot belongs to `sysPrxForUser` NID `0x744680a2`
+  (`sys_initialize_tls`).
+- The loader never processed PRX imports. Observed ELF program headers:
+  PT_TLS (vaddr `0x1135648`, filesz 8, memsz `0x898`), PT_PROC_PARAM
+  (`0x60000001`, magic `0x13bcc5f6`, primary_prio 0x800), PT_PROC_PRX_PARAM
+  (`0x60000002`, magic `0x1b434cec`, 15 libstub records, 194 imports).
+
+### Changes
+
+- New `crates/tombox-ps3/src/imports.rs`: `PT_PROC_PRX_PARAM` /
+  `sys_proc_prx_param` parser (magic `0x1b434cec`, libstub records, NID and
+  stub tables, full bounds/magic/record/pointer validation, stub slot
+  mapping), `PrxImport`/`HleImport`, HLE descriptor constants
+  (`HLE_DESCRIPTOR_BASE=0x3f000000`, `HLE_CODE_BASE=0x3f010000`, 512-import
+  cap), and NID name maps for diagnostics.
+- `ppc.rs`: PS3 process-entry setup (stack frame 0x80, `argv[0]`, r3=1,
+  r4=argv, r5=envp, r6=0, r7=1, r8-r10 PT_TLS descriptors, r12=0x100000) for
+  OS/ABI 102 or SCE/TLS headers; `PT_PROC_PARAM` primary_prio -> LV2 thread
+  priority; import binding replaces each stub slot with `{code, toc}` and
+  maps HLE pages; `Ppc64::step` intercepts HLE PCs and dispatches handlers;
+  unknown import fails loudly with library, NID, name, stub and HLE PC.
+  HLE handlers added: `sys_initialize_tls` (TLS at `0x0e000000`, copy PT_TLS
+  template, zero BSS tail, r13=`0x0e007000`), `sys_lwmutex_create/lock/
+  trylock/unlock/destroy`, `sys_time_get_system_time`,
+  `sys_ppu_thread_get_id`, `cellSysmoduleLoadModule/UnloadModule/IsLoaded`,
+  `cellVideoOutSetGamma` (validates output and gamma 0.8..1.2).
+- `lv2.rs`: syscall 48 `sys_ppu_thread_get_priority` (main thread returns
+  `main_thread_priority`, default 1000; other threads `CELL_ESRCH`; null or
+  unmapped pointer `CELL_EFAULT`); syscall 352 `sys_memory_get_user_memory_size`
+  (total 213 MiB, available minus heap use); `system_time_us` field.
+- `elf.rs`: `PT_TLS`, `PT_PROC_PARAM`, `PT_PROC_PRX_PARAM` constants and type
+  names. `lib.rs`: `pub mod imports` and module docs.
+- `test_support.rs`: `bl_to`, PRX fixture constants and `prx_process_elf`
+  (valid PS3 process ELF with PT_TLS, PT_PROC_PARAM, PT_PROC_PRX_PARAM
+  libstub, NID/slot tables and real 0x20-byte import trampolines).
+- Modules/docs text updated in `ppc.rs`, `exec.rs`, `boot.rs`, launcher UI,
+  `installer/notice.rtf`, README, CLAUDE.md, COMPATIBILITY, ARCHITECTURE,
+  TECHNICAL_DEBT, PS3_RESEARCH, GTA_IV_ANALYSIS, DECISIONS (PS3-ADR-014) and
+  this log. Docs now state mapped bytes 28,467,200 (`0x1b26000`), 3387
+  instructions, and the `cellSpurs` failure instead of the 38-instruction
+  `0x39800000` fault.
+
+### Commands and results (import binding + HLE)
+
+- `cargo test --release --locked -p tombox-ps3 --lib` -> exit 0, 157 passed
+  (was 148; new exec/lv2 tests).
+- `ps3-boot <GTA IV ISO> --dkey 80004375BD894862186281CA9305C377` -> exit 0,
+  `RESULT: preflight passed`; EBOOT step `ELF payload loaded (0x1b26000 bytes
+  mapped)`; execution backend step Ok with updated process/import/HLE wording.
+- `ps3-run <temp EBOOT>` -> exit 1, `loaded ...: entry 0x10230, 28467200 bytes
+  mapped`; `execution stopped at PC 0x3f01026c after 3387 instruction(s):
+  unsupported: PRX import cellSpurs NID 0x95180230 (stub 0xe76f8c) is not
+  implemented (HLE dispatch at PC 0x3f01026c)`.
+- `playbox-launcher --launch <GTA IV ISO> --dkey ...` -> preflight passed;
+  `Game execution failed: unsupported: PRX import cellSpurs NID 0x95180230
+  (stub 0xe76f8c) is not implemented (HLE dispatch at PC 0x3f01026c)`;
+  `Launch outcome: ExecutionFailed(...)`; exit 1. No unmapped read at
+  `0x39800000` any more.
+- Real EBOOT temp files and diagnostic examples deleted before finish;
+  MSI/release assets were not rebuilt.
+
+### Correctness follow-up (2026-12-19)
+
+- `sys_lwmutex_*` HLE now follows the PS3/RPCS3 single-thread behaviour:
+  `create` validates protocol (1/2/4) and recursive (0x10/0x20) attributes and
+  sets owner to `0xffffffff` (free); `lock`/`trylock` acquire a free lock,
+  recursively increment `recursive_count` only when the recursive attribute
+  is set, and return `CELL_EDEADLK` for a non-recursive relock or
+  `CELL_EKRESOURCE` at the count limit; `unlock` returns `CELL_EPERM` when the
+  caller is not the owner. New PS3 error constants added in `lv2.rs`.
+- Validation tightened: `PT_TLS` with `p_filesz > p_memsz` is rejected even
+  when `p_memsz == 0`; non-empty `PT_PROC_PARAM` shorter than 0x20 fails;
+  PRX NID/stub table pointers must be 4-byte aligned; the full 0x20-byte stub
+  range must be mapped; `cellSysmodule*` rejects values above `u16::MAX` instead
+  of truncating.
+- Docs: top `docs/TECHNICAL_DEBT.md` PRX status updated from "not started";
+  slot/trampoline wording corrected (slot holds the stub address; the
+  trampoline loads that address and reads code/TOC words at it); full first-38
+  trace recorded in `docs/GTA_IV_ANALYSIS.md`; `CLAUDE.md` test count and
+  typo fixed.
+- Tests: new `hle_lwmutex_trylock_and_attribute_checks`,
+  `hle_cell_sysmodule_rejects_non_u16_ids` and malformed-table cases (misaligned
+  NID table, PT_TLS memsz 0 with filesz 8, short PT_PROC_PARAM).
+  `cargo test --release --locked --workspace` -> exit 0 (tombox-ps3 157 unit +
+  4 integration; tombox-launcher 11). Real EBOOT rerun with current code:
+  `ps3-run` exit 1, 28,467,200 bytes mapped, 3387 instructions, same
+  `cellSpurs` error at PC `0x3f01026c`.
+
+---
+
+## 2026-12-19 — cellSpurs HLE, PS3 user heap and lwarx/stwcx.; real EBOOT to 1,979,835 instructions
+
+### Diagnosis and changes
+
+- Implemented the minimal `cellSpurs` HLE needed after the 3387-instruction
+  stop: `_cellSpursAttributeInitialize` (0x9518_0230),
+  `cellSpursAttributeSetNamePrefix` (0x0752_9113),
+  `cellSpursAttributeSetSpuThreadGroupType` (0xa839_a4d9) and
+  `cellSpursInitializeWithAttribute` (0xaa62_69a8). The handlers validate
+  pointers/alignment/revision/prefix/group type and fill the guest
+  attribute and `CellSpurs` structures (0x200-byte attribute; 0x1000-byte
+  `CellSpurs`, 0x2000 for SPURS2 when flag bit 4 is set); they do not create
+  SPU threads, LV2 semaphores or event queues. Unmapped pointers fail loudly
+  with `Error::Execution`, other bad arguments return `CELL_SPURS_CORE_ERROR_*`.
+  `imports.rs` maps all 34 EBOOT `cellSpurs` NIDs to names and exposes the four
+  implemented NID constants.
+- Real EBOOT then reached `sys_memory_allocate(size=0xd000000 [208 MiB],
+  flags=0x400, &out)` at PC `0x10b34`. The old 64 MiB heap returned
+  `CELL_ENOMEM`, left the output address 0, and the guest later wrote through
+  `r7=0x10` at PC `0x961084` (`unmapped memory write at 0x14`). `lv2.rs` now
+  uses PS3/RPCS3 user memory: `HEAP_BASE=0x4000_0000`, 256 MiB virtual 1M-page
+  pool, 213 MiB user total; flags 0 or `0x400` = 1 MiB alignment, `0x200` =
+  64 KiB alignment, other flags `CELL_EINVAL`; size 0 or misaligned size
+  `CELL_EALIGN` (0x8001_0010); over the user limit or pool end `CELL_ENOMEM`;
+  bump allocation only, `sys_memory_free` removes the record only. The 208 MiB
+  allocation now succeeds at `0x40000000`.
+- `ppc.rs` added word atomic reservations `lwarx` and `stwcx.` with a
+  single-thread `reservation: Option<u64>`; `stwcx.` stores when the reservation
+  matches, sets CR0[EQ] to the result (+SO), and clears the reservation;
+  `lwarx` with EH bit fails loudly; `ldarx`/`stdcx.` still fail loudly.
+- New tests: `ppc::tests::lwarx_and_stwcx_reserve_and_conditionally_store`,
+  `lv2::tests::memory_allocate_honors_flags_alignment_and_user_memory_limit`,
+  `exec::tests::hle_cell_spurs_attribute_and_initialize_with_attribute`,
+  `exec::tests::hle_cell_spurs_initialize_reports_errors_and_unmapped_pointers`.
+  `allocates_and_frees_user_memory` now uses flags `0x200`;
+  `unknown_prx_import_fails_loudly` uses NID `0xdead_beef`; unused
+  `PRX_OUT_ADDR` now used.
+- Docs updated: `CLAUDE.md`, `README.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/PS3_RESEARCH.md`,
+  `docs/GTA_IV_ANALYSIS.md`, `docs/DECISIONS.md` (PS3-ADR-015), this log,
+  `boot.rs` preflight text and `installer/notice.rtf`.
+
+### Commands and results
+
+- `cargo build --release --locked --workspace` -> exit 0 (only pre-existing
+  legacy-crate warnings; no tombox-ps3 or tombox-launcher warnings).
+- `cargo test --release --locked --workspace` -> exit 0: tombox-ps3 161 unit
+  tests (was 157) + 4 integration tests; tombox-launcher 11 unit tests.
+- Real EBOOT (decrypted local temp file, deleted afterwards):
+  - `ps3-run <temp EBOOT> --max-steps 100000000` -> exit 1; `loaded ...:
+    entry 0x10230, 28467200 bytes mapped`; `execution stopped at PC 0xb79818
+    after 1979835 instruction(s): unsupported: unsupported instruction
+    0xed800032 at PC 0xb79818 (primary opcode 59)` (`fmuls f12,f0,f0`).
+    (Without `--max-steps` the default 1,000,000-step limit stops earlier.)
+  - The trace shows 7 `cellSpurs` HLE calls: instance 1 (attr `0x1918890`,
+    `CellSpurs` `0x1939b80`, revision 2, SDK `0x210001`, 5 SPUs, SPU
+    priority 200, PPU priority 2016, prefix `0xf11200` size 7, group type
+    `0x18`) calls attribute init, set group type, set name prefix and
+    initialize; instance 2 (attr `0x1918690`, `CellSpurs` `0x1938b80`, 1 SPU,
+    SPU priority 201, PPU priority 2016, prefix `0xf111f0` size 9) calls
+    attribute init, set name prefix and initialize. No unimplemented PRX
+    import is reached after `cellSpurs`; the stop is the single-precision FP
+    interpreter gap.
+  - `ps3-boot <GTA IV ISO> --dkey ...` -> exit 0, `RESULT: preflight passed`,
+    EBOOT loaded (0x1b26000 bytes mapped), updated execution-backend wording.
+  - `playbox-launcher --launch <GTA IV ISO> --dkey ...` -> preflight passed;
+    `Game execution failed: unsupported: unsupported instruction 0xed800032 at
+    PC 0xb79818 (primary opcode 59)`; `Launch outcome: ExecutionFailed(...)`;
+    exit 1.
+- Temp debug example and decrypted temp EBOOT removed; MSI/release assets
+  were not rebuilt.
+
+### Follow-up (2026-12-19): single-precision FP opcode 59, cellSpurs fixes, next import
+
+- Diagnosed the next stop after the cellSpurs/heap work: `fmuls f12,f0,f0`
+  (word `0xed800032`, primary opcode 59) at PC `0xb79818` after 1,979,835
+  instructions. Added `Ppc64::op_fps` for opcode-59 single-precision arithmetic
+  (`fadds`, `fsubs`, `fmuls`, `fdivs`, `fsqrts`, `fmadds`, `fmsubs`,
+  `fnmadds`, `fnmsubs`) with f32 rounding; it requires FPSCR round-to-nearest-
+  even like double arithmetic, and `fres`/`frsqrte` plus FP `Rc=1` still fail
+  loudly. New `ppc::tests::single_precision_arithmetic_uses_f32_rounding`
+  covers the arithmetic, f32-vs-f64 rounding, the observed `fmuls` word,
+  non-default round mode failure and `fres` failure.
+- Review fixes in the cellSpurs subset: `ppu0`/`ppu1` sentinels are now the
+  64-bit value `0x0000_0000_ffff_ffff` (RPCS3 writes `0xffffffffull`), `nSpus`
+  is validated as 1..=8 (`CELL_SPURS_CORE_ERROR_INVAL` instead of silent
+  truncation), and one attribute validator is shared by all four handlers.
+  Tests updated for the sentinel and `nSpus=9`; the unmapped-spurs error test
+  sets `nSpus=1`; lwarx test adds EH=1 rejection and reservation clearing on
+  failed `stwcx.`.
+- `imports.rs`: added `CELL_SYNC` and NID `0xa907_2dee` ->
+  `cellSyncMutexInitialize` for diagnostics. Source module docs in `ppc.rs`,
+  `exec.rs` and `lv2.rs` updated; `boot.rs` preflight text and
+  `docs/DECISIONS.md` PS3-ADR-016 added.
+
+### Commands and results (follow-up)
+
+- `cargo build --release --locked --workspace` -> exit 0 (only pre-existing
+  legacy-crate warnings).
+- `cargo test --release --locked --workspace` -> exit 0: tombox-ps3 162 unit
+  tests + 4 integration tests; tombox-launcher 11 unit tests.
+- Real EBOOT: `ps3-run <temp EBOOT> --max-steps 100000000` -> exit 1, 28,467,200
+  bytes mapped, `execution stopped at PC 0x3f0102cc after 1981052
+  instruction(s): unsupported: PRX import cellSync NID 0xa9072dee
+  (cellSyncMutexInitialize) (stub 0xe7726c) is not implemented (HLE dispatch
+  at PC 0x3f0102cc)`.
+- `ps3-boot <GTA IV ISO> --dkey ...` -> exit 0, `RESULT: preflight passed`,
+  updated execution-backend wording. `playbox-launcher --launch <GTA IV ISO>
+  --dkey ...` -> preflight passed, `Game execution failed: unsupported: PRX
+  import cellSync NID 0xa9072dee (cellSyncMutexInitialize) (stub 0xe7726c) is
+  not implemented (HLE dispatch at PC 0x3f0102cc)`, `Launch outcome:
+  ExecutionFailed(...)`, exit 1.
+- Temp debug example and decrypted temp EBOOT removed; MSI/release assets
+  were not rebuilt.
+
+## 2026-12-19 — cellSyncMutexInitialize HLE; real EBOOT to 1,983,320 instructions (VMX lvx stop)
+
+- Implemented the `cellSync` `cellSyncMutexInitialize` PRX import
+  (NID `0xa907_2dee`, stub `0xe7726c`, HLE PC `0x3f0102cc`). RPCS3
+  `cellSync.h`/`cellSync.cpp` and the ps3ida/psdevwiki NID lists confirm the
+  name, the 4-byte 4-byte-aligned `CellSyncMutex` `{rel, acq}` control counter
+  and the error codes. The new `ppc.rs` handler returns
+  `CELL_SYNC_ERROR_NULL_POINTER` (`0x8041_0111`) for a null pointer,
+  `CELL_SYNC_ERROR_ALIGN` (`0x8041_0110`) for a misaligned pointer, fails
+  loudly on an unmapped 4-byte range, clears the control word to 0 and returns
+  `CELL_OK`. `step_hle_import` dispatches the `cellSync` NID. `imports.rs`
+  now maps all 38 `cellSync` export NIDs from the ps3ida `ps3.xml` list to
+  names for diagnostics (the EBOOT imports three: `cellSyncMutexInitialize`
+  `0xa9072dee`, `cellSyncMutexLock` `0x1bb675c2`, `cellSyncMutexUnlock`
+  `0x91f2b7b0`).
+- Added `exec::tests::hle_cell_sync_mutex_initialize_clears_counter_and_reports_errors`
+  (null, misaligned, aligned clear, unmapped loud error). Module docs in
+  `ppc.rs`, `exec.rs` and `imports.rs` updated; `boot.rs` preflight wording,
+  `CLAUDE.md`, `README.md`, `docs/COMPATIBILITY.md`, `docs/ARCHITECTURE.md`,
+  `docs/TECHNICAL_DEBT.md`, `docs/PS3_RESEARCH.md`, `docs/GTA_IV_ANALYSIS.md`,
+  `docs/DECISIONS.md` (PS3-ADR-017) and `installer/notice.rtf` updated.
+- Real EBOOT trace (temporary helper, deleted afterwards): one
+  `cellSyncMutexInitialize` call at step 1,981,052 with `r3=0x19bcf1c`
+  (stub `0xe7726c`, HLE PC `0x3f0102cc`; the control word was already 0;
+  returned 0). The run then reaches PC `0xa92244` (1,983,320 instructions) and
+  stops loudly on the next unsupported instruction: word `0x7c0100ce`
+  (primary opcode 31, extended opcode 103 = Altivec/VMX `lvx`, a 16-byte
+  vector load from the stack). No further PRX import is reached before this
+  VMX gap.
+
+### Commands and results
+
+- `cargo build --release --locked --workspace` -> exit 0 (only pre-existing
+  legacy-crate warnings).
+- `cargo test --release --locked --workspace` -> exit 0: tombox-ps3 163 unit
+  tests + 4 integration tests; tombox-launcher 11 unit tests.
+- Real EBOOT: `ps3-run <temp EBOOT> --max-steps 100000000` -> exit 1, 28,467,200
+  bytes mapped, `execution stopped at PC 0xa92244 after 1983320
+  instruction(s): unsupported: unsupported instruction 0x7c0100ce at PC
+  0xa92244 (primary opcode 31, extended opcode 103)`.
+- `ps3-boot <GTA IV ISO> --dkey ...` -> exit 0, `RESULT: preflight passed`,
+  updated execution-backend wording. `playbox-launcher --launch <GTA IV ISO>
+  --dkey ...` -> preflight passed, `Game execution failed: unsupported:
+  unsupported instruction 0x7c0100ce at PC 0xa92244 (primary opcode 31,
+  extended opcode 103)`, `Launch outcome: ExecutionFailed("unsupported:
+  unsupported instruction 0x7c0100ce at PC 0xa92244 (primary opcode 31,
+  extended opcode 103)")`, exit 1.
+- `git diff --check` -> exit 0. Temp debug example, trace and decrypted temp
+  EBOOT removed; MSI/release assets were not rebuilt.
+
+## 2026-12-19 — full cellSync HLE family (38 public exports + hidden ...2 NIDs)
+
+- Implemented all 38 public `cellSync` NIDs in `imports.rs`/`ppc.rs`: Mutex
+  (`Initialize`, `Lock`, `TryLock`, `Unlock`), Barrier (`Initialize`,
+  `Notify`, `TryNotify`, `Wait`, `TryWait`), Rwm (`Initialize`, `Read`,
+  `TryRead`, `Write`, `TryWrite`), Queue (`Initialize`, `Push`, `TryPush`,
+  `Pop`, `TryPop`, `Peek`, `TryPeek`, `Size`, `Clear`) and LFQueue
+  (`Initialize`, `Clear`, `Size`, `Depth`, `GetDirection`, `GetEntrySize`,
+  `GetSignalAddress`, `AttachLv2EventQueue`, `DetachLv2EventQueue`,
+  `GetPushPointer`, `CompletePushPointer`, `PushBody`, `GetPopPointer`,
+  `CompletePopPointer`, `PopBody`). Added constants/names for the four hidden
+  `_cellSyncLFQueue...2` NIDs (`0x6bb4ef9d`, `0x35bbdad2`, `0x46356fe0`,
+  `0x7a51deee`), which dispatch to loud `Error::Unsupported`. Semantics follow
+  RPCS3 `cellSync.h`/`cellSync.cpp` single-thread model, with LP64 guest
+  layouts (Rwm 16 bytes align 16; Queue 32 bytes align 32 with reserved u64)
+  and error codes (NULL/ALIGN/INVAL/PERM/BUSY/AGAIN/STAT). Blocking
+  waits/notifies that would wait, waiter callbacks, LFQueue ANY2ANY low-level
+  push/pop and event-queue attach/detach with `num > 0` fail loudly with
+  `Error::Unsupported`; invalid/misaligned/unmapped ranges fail loudly. Fixed
+  handshake-array out-of-range panic, and loud errors leave RWM control words
+  and LFQueue push2/pop2/push1/pop1 unchanged.
+- Added `Lv2::sdk_version` parsed from `PT_PROC_PARAM` `0x0c..0x10` (default
+  `-1`); `cellSyncLFQueueInitialize` uses it for the SDK > `0x17ffff` zero-queue
+  / `init` gates (fallback `0x460000`).
+- Added seven `exec::tests`: `hle_cell_sync_mutex_lock_trylock_unlock_and_errors`,
+  `hle_cell_sync_barrier_notify_wait_and_errors`,
+  `hle_cell_sync_rwm_read_write_and_errors`,
+  `hle_cell_sync_queue_push_pop_peek_and_errors`,
+  `hle_cell_sync_lfqueue_initialize_queries_and_errors`,
+  `hle_cell_sync_lfqueue_low_level_push_pop_and_errors`,
+  `hle_cell_sync_lfqueue_pointer_wrap_and_handshake_errors` (focused run 8/8
+  including the existing mutex initialize test). Module docs in `ppc.rs`,
+  `exec.rs` and `boot.rs` preflight wording and docs (`CLAUDE.md`, `README.md`,
+  `docs/COMPATIBILITY.md`, `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`,
+  `docs/PS3_RESEARCH.md`, `docs/GTA_IV_ANALYSIS.md`, `docs/DECISIONS.md`
+  PS3-ADR-018, `installer/notice.rtf`) updated.
+
+### Commands and results
+
+- `cargo test --release --locked -p tombox-ps3 hle_cell_sync` -> exit 0
+  (8 passed).
+- `cargo build --release --locked --workspace` -> exit 0 (pre-existing legacy
+  crate warnings only).
+- `cargo test --release --locked --workspace` -> exit 0: tombox-ps3 170 unit
+  tests + 4 integration tests; tombox-launcher 11 unit tests.
+- Real EBOOT: `ps3-run <temp EBOOT> --max-steps 100000000` -> exit 1,
+  28,467,200 bytes mapped, entry `0x10230`, `execution stopped at PC 0xa92244
+  after 1983320 instruction(s): unsupported: unsupported instruction
+  0x7c0100ce at PC 0xa92244 (primary opcode 31, extended opcode 103)`;
+  only `cellSyncMutexInitialize` is reached before the VMX gap.
+- `ps3-boot <GTA IV ISO> --dkey ...` -> exit 0, `RESULT: preflight passed`
+  with the updated execution-backend wording. `playbox-launcher --launch
+  <GTA IV ISO> --dkey ...` -> preflight passed, same `Game execution failed`
+  VMX `lvx` message and `ExecutionFailed(...)`, exit 1.
+- `git diff --check` -> exit 0. Temp EBOOT and logs removed; MSI/release
+  assets were not rebuilt.
+
+## 2026-12-20 — ANY2ANY algorithm, VMX subset, LV2 semaphores, SPURS/startup HLE, real EBOOT to SPURS event wait
+
+- Implemented the hidden ANY2ANY LFQueue helpers in `ppc.rs`
+  (`_cellSyncLFQueueGetPushPointer2`, `CompletePushPointer2`,
+  `GetPopPointer2`, `CompletePopPointer2`) with a reserve/complete algorithm
+  modelled on RPCS3/libsre queue layout (in-flight counters, pointer packs,
+  waiter checks); `PushBody`/`PopBody` work through them and fail loudly only
+  when they would block. Added `exec.rs` tests covering round-trips, full/empty
+  try paths, wrap, and hidden `...2` NIDs on non-ANY2ANY queues.
+- Extended the PPE interpreter (`ppc.rs`): 128-bit big-endian VMX vector
+  registers and subset (`lvx`/`lvxl`/`stvx`/`stvxl`, `lvsl`/`lvsr`, element
+  loads/stores, wrapping/saturating integer add/sub with VSCR[SAT], logical,
+  pack/merge/splat, min/max, rotate/shift, multiply, compares with CR6 dot
+  record, `vperm`/`vsel`/`vsldoi`, vector FP add/sub/max/min/compare,
+  `vmaddfp`/`vnmsubfp`, `mfvscr`/`mtvscr`; vector estimates fail loudly),
+  `mftb` TB/TBU, VRSAVE, `fctid`/`fctidz`, `frin`/`frip`/`friz`/`frim` and
+  exact `fre`/`fres`/`frsqrte`/`frsqrtes` estimates.
+- LV2 (`lv2.rs`): semaphore syscalls 90-94/114, `sys_spu_initialize` 169,
+  time base, atexit/netctl state; blocking semaphore waits fail loudly.
+- HLE imports (`ppc.rs`/`imports.rs`): `_sys_process_atexitspawn`,
+  `_sys_process_at_Exitspawn`, `sys_net_initialize_network_ex`,
+  `cellNetCtlInit`/`Term`/`GetState`, and `cellSpurs` job-chain attribute
+  initialize/halt-on-error/create, taskset create, event-flag initialize/
+  attach/wait/try-wait, task LS-pattern/context-size/generate-LS-pattern and
+  create-task bookkeeping; blocking event-flag waits fail loudly when no SPU
+  producer exists.
+- Added unit tests for VMX load/store/arithmetic/permute/saturation, `mftb`,
+  `fctidz` and LV2 semaphores/`sys_spu_initialize`.
+- Real EBOOT: `ps3-run --max-steps 100000000` runs 4,036,871 instructions and
+  stops loudly at `cellSpursEventFlagWait` (event flag `0x195b400`, events
+  `0x0000`, mask `0xffff`) because no SPU task can run or signal; the next
+  missing subsystem is SPU execution plus the SPURS task/job runtime and LV2
+  event queues/threads.
+- Docs updated: `CLAUDE.md`, `README.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/PS3_RESEARCH.md`,
+  `docs/GTA_IV_ANALYSIS.md`, `crates/tombox-ps3/src/boot.rs` preflight
+  wording, `installer/notice.rtf`, module docs and `docs/DECISIONS.md`
+  (PS3-ADR-019).
+
+## 2026-12-20 — SPU interpreter and first SPURS task execution; real EBOOT to sys_ppu_thread_create
+
+- Added `crates/tombox-ps3/src/spu.rs`: a fail-loud SPU interpreter with a
+  96-mnemonic integer subset, 256 KiB local store, 128 registers, MFC channels
+  and DMA (`GET`/`PUT`/`GETLAR`/`PUTLLC`/`PUTLLUC`, tag and atomic status),
+  SPURS context setup from `Taskset`/`cellSpursCreateTask` and SPURS syscalls
+  `EXIT`, `YIELD`, `WAIT_SIGNAL`, `POLL`, `RECV_WKL_FLAG`. One task runs at a
+  time; unsupported instructions, channels and commands fail loudly.
+- `cellSpursCreateTask` now builds the task from its `TaskInfo` and ELF and
+  runs it in the SPU interpreter until it blocks or exits. On the real EBOOT
+  the task does `GETLLAR`/`PUTLLC` on event flag `0x195b400`, sets bit 0,
+  registers its wait slot in event flag `0x195b380` and blocks in
+  `WAIT_SIGNAL`; `cellSpursEventFlagWait` passes.
+- Fixed four interpreter/setup bugs found with the real task: the management
+  area check now uses `ls_bytes[0] & 0xfc != 0`; `andc` computes `ra & ~rb`;
+  `PUTLLC` compares memory with the `GETLLAR` reservation snapshot before it
+  writes the new local-store data; planted `SpursTasksetContext` fields use
+  offsets `base+0x8b0..0x8d4`.
+- Added four SPU unit tests (`andc_uses_ra_and_not_rb`,
+  `shufb_selects_bytes_and_special_values`, `putllc_checks_the_reservation_snapshot`,
+  `from_taskset_plants_context_and_registers`).
+- Real EBOOT: `ps3-run --max-steps 100000000` runs 4,037,066 instructions and
+  stops loudly at `sysPrxForUser` `sys_ppu_thread_create` (NID `0x24a1ea07`,
+  stub `0xe772ec`, HLE PC `0x3f0102d8`, LR `0x962a1c`).
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/PS3_RESEARCH.md`,
+  `docs/GTA_IV_ANALYSIS.md`, `crates/tombox-ps3/src/boot.rs` preflight
+  wording, `installer/notice.rtf`, launcher UI text and `docs/DECISIONS.md`
+  (PS3-ADR-020).
+- Checks: `cargo test --release --locked -p tombox-ps3 --lib spu::tests`
+  (4 passed) and `cargo test --release --locked -p tombox-ps3` (184 passed,
+  plus 4 integration tests) pass. Temporary research files removed.
+
+## 2026-12-20 — PPU threads and `sys_ppu_thread_create`; real EBOOT to `sys_fs` `cellFsStat`
+
+- Added minimal LV2 PPU thread support in `ppc.rs`: per-thread saved register
+  state (`PpuCpuState`), thread status (ready/running/blocked/exited), main
+  thread id 1 plus new ids from 2, a cooperative round-robin scheduler with a
+  10,000-instruction time slice, thread exit via syscall 41, HLE
+  `sys_ppu_thread_exit` (NID `0xaff080a4`) or a `blr` return to synthetic PC
+  `0x3f020000`, and per-thread `sys_ppu_thread_get_id`/priority lookup.
+- Implemented `sysPrxForUser` `sys_ppu_thread_create` (NID `0x24a1ea07`):
+  validates the output pointer, OPD entry `{code, rtoc}`, priority range
+  -512..3071, flags (joinable+interrupt returns EPERM; the interrupt flag
+  returns a loud unsupported error), optional thread name
+  and stack size; allocates a 64 KiB-aligned stack from `0x2000_0000` and a
+  TLS block after the main TLS area; sets r1=stack top-0x70, r2=rtoc, r3=arg,
+  r4=0, LR=`0x3f020000`, writes the thread id and schedules the thread.
+- Added cooperative blocking: `sys_semaphore_wait` (92) blocks the calling
+  thread for timeout 0 and retries after `sys_semaphore_post` (94) wakes it
+  (timed waits fail loudly); `sys_lwmutex_lock` blocks on a mutex owned by
+  another thread and `sys_lwmutex_unlock` wakes waiters; per-thread owner ids
+  replace the hard-coded thread 1 in lwmutex.
+- Added unit tests: `hle_sys_ppu_thread_create_runs_thread_tls_and_exit`
+  (OPD entry, TLS block, stack, arg, `blr` exit, ids),
+  `ppu_threads_block_on_semaphores_and_wake` (semaphore wait/post across two
+  threads and per-thread `get_id`),
+  `ppu_thread_lwmutex_block_priority_and_hle_exit` (cross-thread lwmutex
+  block/wake, syscall 48 priority for thread 2, HLE `sys_ppu_thread_exit`),
+  `ppu_thread_create_rejects_interrupt_flag_loudly`, and
+  `thread_switch_invalidates_lwarx_reservation`. PPU thread switches now drop
+  saved `lwarx` reservations so another thread's store cannot leave a stale
+  reservation valid.
+- Real EBOOT: `ps3-run --max-steps 100000000` runs 4,041,953 instructions;
+  `sys_ppu_thread_create` creates worker thread 2, the worker blocks on
+  semaphore `0x96000100`, the main thread posts it, and execution stops
+  loudly at `sys_fs` `cellFsStat` (NID `0x7de6dced`, stub `0xe76a4c`, HLE PC
+  `0x3f0101c4`, LR `0x981078`; r3=`0x7ffeead4` path, r4=`0x7ffeeaa0` stat
+  output).
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/PS3_RESEARCH.md`,
+  `docs/GTA_IV_ANALYSIS.md`, `crates/tombox-ps3/src/boot.rs` preflight
+  wording, `installer/notice.rtf`, launcher UI text and `docs/DECISIONS.md`
+  (PS3-ADR-021).
+- Checks: `cargo test --release --locked -p tombox-ps3` and
+  `cargo build --release --locked --bin ps3-run` pass.
+
+## 2026-12-20 — Minimal `sys_fs` `cellFsStat`; real EBOOT to `cellFsOpen`
+
+- Added `sys_fs` library/NID lookup (`NID_CELL_FS_STAT` `0x7de6dced`,
+  `NID_CELL_FS_OPEN` `0x718bf5f8` named for the next fail-loud error).
+- Implemented HLE `sys_fs` `cellFsStat(path, sb)` in `ppc.rs` with the 52-byte
+  big-endian `CellFsStat` layout (mode `0x00`, uid `0x04`, gid `0x08`, atime
+  `0x0c`, mtime `0x14`, ctime `0x1c`, size `0x24`, blksize `0x2c`). It
+  validates the guest path and stat pointers (`CELL_EFAULT`), accepts paths up
+  to 1024 bytes before NUL (1025 bytes return `CELL_ENAMETOOLONG`), rejects
+  relative/empty paths (`CELL_ENOENT`), and models `/` (`IFDIR|0711`, size 258,
+  block size 512, uid/gid/time -1) plus mounted device roots `/dev_bdvd`,
+  `/app_home`, `/dev_flash`, `/dev_flash2`, `/dev_flash3` (read-only,
+  uid/gid -1) and `/dev_hdd0` (writable, uid/gid 0), with times -1 and
+  directory size equal to the RPCS3 mount block size (`/dev_bdvd` 2048,
+  `/app_home` 512, `/dev_flash*` 8192, `/dev_hdd0` 4096). Paths below a device
+  root return `CELL_ENOENT` until a disc/HDD VFS exists; unknown devices return
+  `CELL_ENOTMOUNTED`; error paths leave all 52 stat bytes unchanged.
+- Added three `exec::tests` unit tests: `hle_cell_fs_stat_fills_root_and_device_roots`
+  (all device roots, per-mount block sizes, `/dev_flash2`/`/dev_flash3`),
+  `hle_cell_fs_stat_reports_missing_and_unmounted_paths` (including 1024-byte
+  accepted and 1025-byte rejected paths and 52-byte untouched stat errors) and
+  `hle_cell_fs_stat_validates_guest_pointers` (null/unmapped/cross-page
+  pointers).
+- Real EBOOT: `ps3-run --max-steps 100000000` calls `cellFsStat` for
+  `/dev_bdvd/PS3_GAME/USRDIR/common.rpf` (r3=`0x7ffeead4`, r4=`0x7ffeeaa0`, LR
+  `0x981078`); the minimal VFS returns `CELL_ENOENT`, and the EBOOT continues
+  to `sys_fs` `cellFsOpen` (NID `0x718bf5f8`, stub `0xe76a2c`, HLE PC
+  `0x3f0101c0`, LR `0x981474`), which stops loudly after 4,043,028
+  instructions (r3=`0x7ffeeb94` path, r4=0 flags, r5=`0x7ffeeb90` fd output).
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/PS3_RESEARCH.md`,
+  `docs/GTA_IV_ANALYSIS.md`, `crates/tombox-ps3/src/boot.rs` preflight
+  wording, `installer/notice.rtf` and `docs/DECISIONS.md` (PS3-ADR-022).
+- Checks: `cargo test --release --locked -p tombox-ps3` and
+  `cargo build --release --locked --bin ps3-run` pass; temporary EBOOT deleted
+  before the final reply.
+
+## 2026-12-20 — Minimal `sys_fs` `cellFsOpen` with attached-disc `/dev_bdvd`; real EBOOT to `cellFsLseek`
+
+- Added `NID_CELL_FS_OPEN` (`0x718bf5f8`) dispatch and `NID_CELL_FS_LSEEK`
+  (`0xa397d042`) name mapping for the next fail-loud error.
+- Added `DiscImage::try_stat` (`disc.rs`: only `Error::Format("path not found:...")`
+  maps to `Ok(None)`; other errors propagate) and disc attachment to `Ppc64`
+  (`set_disc_image` with a shared `DiscImage`; `run_disc_with_key` attaches
+  the opened disc before execution; `ps3-run --disc <iso> [--dkey <spec>]`
+  attaches a disc from the CLI).
+- Implemented minimal read-only `sys_fs` `cellFsOpen(path, flags, fd, arg, size)`
+  in `ppc.rs`: validates `fd` (`CELL_EFAULT`), fails loudly for flags other
+  than `CELL_FS_O_RDONLY = 0` or non-null `arg`/`size` before path
+  resolution, then validates the path and returns `CELL_EISDIR` for `/`,
+  device roots and disc directories, `CELL_ENOTMOUNTED` for unknown devices,
+  and `CELL_ENOENT` for relative/missing paths and mounts without a backing
+  store; attached-disc `/dev_bdvd` files get sequential descriptors from 3
+  written to `fd`. `cellFsStat` now reports attached-disc `/dev_bdvd` files
+  (`IFREG|0444`, real size, uid/gid -1, block size 2048) and directories
+  (`IFDIR|0555`, size 2048).
+- Added five `exec::tests` tests and one `disc.rs` test: open
+  argument/pointer validation (including unsupported flags/arguments before
+  path classification), missing/directory/unmounted paths, attached-disc open
+  and stat fields, sequential descriptors 3 then 4 for two disc files,
+  `run_disc` attaching its disc so a synthetic EBOOT opens
+  `/dev_bdvd/PS3_GAME/USRDIR/common.rpf`, and direct `try_stat` results (file,
+  directory, missing); updated existing stat tests.
+- Real EBOOT: returning `CELL_ENOENT` for `cellFsOpen` crashed the guest at
+  `0x44923c` (`unmapped memory write at 0x0`, 4,043,086 instructions) because
+  the open wrapper returns -1 and the caller writes through null. With the
+  attached GTA IV disc, `ps3-run --disc ... --dkey ... --max-steps 100000000`
+  opens `common.rpf` (fd 3) and reaches 4,045,103 instructions, stopping
+  loudly at `sys_fs` `cellFsLseek` (NID `0xa397d042`, stub `0xe76a8c`, HLE PC
+  `0x3f0101cc`, LR `0x980994`; r3=3, r4=0, r5=0, r6=`0x7ffeec78`).
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/PS3_RESEARCH.md`,
+  `docs/GTA_IV_ANALYSIS.md`, `crates/tombox-ps3/src/boot.rs` preflight
+  wording, `installer/notice.rtf` and `docs/DECISIONS.md` (PS3-ADR-023).
+- Checks: `cargo test --release --locked -p tombox-ps3` and
+  `cargo build --release --locked --bin ps3-run` pass; temporary EBOOT and logs
+  deleted before the final reply.
+
+## 2026-12-20 — Minimal `sys_fs` `cellFsLseek` with per-descriptor offsets; real EBOOT to `cellFsRead`
+
+- Added `NID_CELL_FS_READ` (`0x4d5ff8e2`, name `cellFsRead`) to `imports.rs`
+  for the next fail-loud error; dispatch `NID_CELL_FS_LSEEK`
+  (`0xa397d042`) to the new handler in `ppc.rs`.
+- `ppc.rs`: `cellFsOpen` now records each read-only `/dev_bdvd` descriptor in
+  an `open_files` map (size at open, initial offset 0), keeping sequential
+  descriptors from 3. New `cellFsLseek(fd, offset, whence, pos)` validates
+  `pos` (8 mapped bytes, `CELL_EFAULT`), the descriptor (`CELL_EBADF =
+  0x8001002a`), then `whence` (`CELL_FS_SEEK_SET=0`, `CUR=1`, `END=2`) and
+  the result range (`CELL_EINVAL` for unknown whence or negative/overflowing
+  result); supports seeking past EOF; writes the big-endian u64 position,
+  updates the descriptor offset and returns 0. On every error `pos` and the
+  descriptor offset stay unchanged; descriptors track offsets independently.
+- Added three `exec::tests` tests:
+  `hle_cell_fs_lseek_repositions_open_disc_file` (8 seeks on fd 3 covering
+  initial 0, SET/CUR/END, negative offsets and past EOF),
+  `hle_cell_fs_lseek_validates_pointer_fd_whence_and_ranges` (unopened fd,
+  null/unmapped/cross-page `pos`, invalid fds/whences/negative ranges,
+  untouched outputs and descriptor offset) and
+  `hle_cell_fs_lseek_tracks_descriptors_independently` (two disc files with
+  independent offsets and `SEEK_END` sizes, plus 64-bit offsets/positions in
+  the first test); extended the synthetic EBOOT test
+  `run_disc_attaches_disc_image_for_sys_fs_open_lseek_and_read` to open, seek
+  and read fd 3 via `run_disc`.
+- Real EBOOT: `ps3-run /tmp/playbox-eboot.bin --disc <gta4 iso> --dkey <dkey>
+  --max-steps 100000000` calls `cellFsLseek` with r3=3, r4=0 (`SEEK_SET`),
+  r5=0, r6=`0x7ffeec78` at 4,045,103 instructions; it succeeds (writes
+  position 0), then execution stops after 4,045,120 instructions at `sys_fs`
+  `cellFsRead` (NID `0x4d5ff8e2`, stub `0xe769ec`, HLE PC `0x3f0101b8`, LR
+  `0x9809ec`; r3=3, r4=`0x7ffef020`, r5=0x14, r6=`0x7ffeec70`).
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/PS3_RESEARCH.md`,
+  `docs/GTA_IV_ANALYSIS.md`, `crates/tombox-ps3/src/boot.rs` preflight
+  wording, `installer/notice.rtf` and `docs/DECISIONS.md` (PS3-ADR-024).
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (201 unit
+  tests, 4 integration tests) and `cargo build --release --locked --bin
+  ps3-run` passes; temporary EBOOT deleted before the final reply.
+
+## 2026-12-20 — Minimal `sys_fs` `cellFsRead` from descriptor offsets; real EBOOT to `cellSysutilRegisterCallback`
+
+- Added `CELL_SYSUTIL` / `NID_CELL_SYSUTIL_REGISTER_CALLBACK` (`0x9d98afa0`,
+  name `cellSysutilRegisterCallback`) to `imports.rs` for the next fail-loud
+  error; dispatch `NID_CELL_FS_READ` (`0x4d5ff8e2`) to the new handler in
+  `ppc.rs`.
+- `disc.rs`: added `DiscImage::read_range(path, offset, len)` for ISO9660 and
+  UDF files (UDF `read_extents_at` handles offset, recorded and sparse extents;
+  fails loudly for missing paths, directories or an offset past EOF). Added
+  `disc::tests::udf_read_range_uses_file_offset_and_reports_errors` (non-zero
+  offsets, partial EOF, EOF read returning empty, past-EOF/missing/directory
+  errors on the synthetic UDF image).
+- `ppc.rs`: `CellFsOpenFile` now stores the disc-relative path with the size
+  and offset. New `cellFsRead(fd, buf, nbytes, nread)` validates `nread` (8
+  mapped bytes, `CELL_EFAULT`, untouched on error), null `buf` (`CELL_EFAULT`),
+  descriptor (`CELL_EBADF`), then the buffer range for
+  `want = min(nbytes, size - offset)` (`CELL_EFAULT`), zeroing `nread` on the
+  buffer/descriptor errors and leaving `buf` and the offset unchanged; a
+  zero-byte or EOF/past-EOF read writes `nread = 0` without touching `buf` or
+  the offset; otherwise it reads `want` bytes from the shared attached disc at
+  the stored path/offset, copies them to `buf`, advances the offset by the
+  bytes read, writes the big-endian u64 byte count to `nread` and returns 0.
+  Descriptors track offsets independently. Null `nread` returns `CELL_EFAULT`
+  (RPCS3 substitutes a dummy pointer; this port requires a mapped pointer).
+- Added three `exec::tests` tests:
+  `hle_cell_fs_read_uses_descriptor_offset_and_advances` (reads, partial EOF,
+  EOF/past-EOF, zero-byte read, reposition and a range across a 2048-byte
+  sector boundary on a second descriptor),
+  `hle_cell_fs_read_validates_pointers_fd_and_nbytes` (pointer/fd/buffer
+  validation, `nread` zeroing, untouched buffers, failed reads leaving the
+  offset unchanged) and
+  `hle_cell_fs_read_tracks_descriptor_offsets_independently` (two disc files,
+  alternating reads on fds 3 and 4). Extended and renamed the synthetic EBOOT
+  test `run_disc_attaches_disc_image_for_sys_fs_open_lseek_and_read`, which
+  opens, seeks and reads 4 bytes via `run_disc` and exits with the first word
+  `0x52414745` ("RAGE").
+- Real EBOOT: `ps3-run /tmp/playbox-eboot.bin --disc <gta4 iso> --dkey <dkey>
+  --max-steps 100000000` calls `cellFsRead(3, 0x7ffef020, 0x14, 0x7ffeec70)`
+  at 4,045,120 instructions; it reads 20 bytes from `common.rpf` at offset 0
+  and advances fd 3. Execution continues to 70,484,554 instructions and stops
+  at `cellSysutil` NID `0x9d98afa0` (`cellSysutilRegisterCallback`, stub
+  `0xe7686c`, HLE PC `0x3f010188`, LR `0xa27f24`; r3=0 slot,
+  r4=`0x112ba48` callback, r5=`0x40003b10` userdata, r6=0, r7=`0x6e`,
+  r8=`0x6e`, r9=`0xf1bf10`, r10=`0x40003ca0`, r11=`0x77`).
+- Launcher run: `playbox-launcher --launch <gta4 iso> --dkey <dkey>` passes
+  preflight and stops at the 50,000,000 default instruction limit (PC
+  `0x988c04`, `Launch outcome: RunLimitReached { steps: 50000000 }`, exit 1);
+  the 70,484,554-instruction stop at `cellSysutilRegisterCallback` is observed
+  with `ps3-run --max-steps 100000000`.
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/PS3_RESEARCH.md`,
+  `docs/GTA_IV_ANALYSIS.md`, `crates/tombox-ps3/src/boot.rs` preflight
+  wording, `installer/notice.rtf` and `docs/DECISIONS.md` (PS3-ADR-025).
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (205 unit
+  tests, 4 integration tests), `cargo build --release --locked --bin ps3-run`
+  and `cargo build --release --locked -p tombox-launcher --bin
+  playbox-launcher` pass, and `git diff --check` passes; temporary EBOOT
+  deleted before the final reply.
+
+## 2026-12-20 — Minimal `cellSysutil` `cellSysutilRegisterCallback`; real EBOOT to `cellGcmSys`
+
+- `ppc.rs`: added `CELL_SYSUTIL_CALLBACK_SLOTS = 4`,
+  `CELL_SYSUTIL_ERROR_VALUE = 0x8002b102` and
+  `Ppc64::sysutil_callbacks: [Option<(u64, u64)>; 4]`; dispatch
+  `NID_CELL_SYSUTIL_REGISTER_CALLBACK` (`0x9d98afa0`) to
+  `hle_cell_sysutil_register_callback`. The handler stores `(func, userdata)`
+  as low-32-bit guest pointers in slot 0-3 and returns 0, or returns
+  `CELL_SYSUTIL_ERROR_VALUE` for slot >= 4 without changing any slot. No guest
+  memory is read and callbacks are not invoked.
+- `imports.rs`: added `CELL_GCM_SYS = "cellGcmSys"` and
+  `NID_CELL_GCM_INIT2_X_B70B4AD3 = 0xb70b4ad3` (name
+  `cellGcmInit2_xB70B4AD3`) for the next fail-loud error only.
+- Added two `exec::tests` tests:
+  `hle_cell_sysutil_register_callback_stores_and_overwrites_slots` (slots
+  0-3, overwrite slot 2, high 32 bits in r4/r5 truncated, exit 0, registry
+  contents) and
+  `hle_cell_sysutil_register_callback_rejects_slots_above_three` (slots 4, 5,
+  `0xffff_ffff` return `0x8002b102`, slot 0 unchanged).
+- Real EBOOT: `ps3-run /tmp/playbox-eboot.bin --disc <gta4 iso> --dkey <dkey>
+  --max-steps 100000000` calls `cellSysutilRegisterCallback(0, 0x112ba48,
+  0x40003b10)` at 70,484,554 instructions; it returns 0 and stores slot 0.
+  Execution continues to 70,486,573 instructions and stops at `cellGcmSys`
+  NID `0xb70b4ad3` (`cellGcmInit2_xB70B4AD3`, stub `0xe7664c`, HLE PC
+  `0x3f010144`, LR `0xa15f78`; r3=`0x19f4e30` context, r4=`0x300000` command
+  size, r5=0 I/O size, r6=0 I/O address, r7=0 is-main-memory).
+- The launcher's 50,000,000-step default limit was previously observed to
+  stop with `RunLimitReached { steps: 50000000 }` at PC `0x988c04` (exit 1)
+  before this import; the 70,486,573-instruction stop is observed with
+  `ps3-run --max-steps 100000000`.
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/PS3_RESEARCH.md`
+  (section 8g), `docs/GTA_IV_ANALYSIS.md`, `crates/tombox-ps3/src/boot.rs`
+  preflight wording, `installer/notice.rtf` and `docs/DECISIONS.md`
+  (PS3-ADR-026).
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (207 unit
+  tests, 4 integration tests), `cargo build --release --locked --bin ps3-run`
+  and `cargo build --release --locked -p tombox-launcher --bin
+  playbox-launcher` pass, and `git diff --check` passes; temporary EBOOT
+  deleted before the final reply.
+
+## 2026-12-20 — Minimal `cellGcmSys` `cellGcmInit2_xB70B4AD3`; real EBOOT to `cellGcmMapEaIoAddress`
+
+- `ppc.rs`: added `CellGcmContextData`, `CellGcmConfig`, `CellGcmState` and
+  `Ppc64::gcm: Option<CellGcmState>`, plus constants for the RSX local-memory
+  base `0xC0000000`, synthetic context page `0x6E000000`, 4 KiB command-buffer
+  reserve, 32 KiB first segment, GCM error codes (`INVALID_VALUE`
+  `0x80210003`, `INVALID_ALIGNMENT` `0x80210004`) and frequencies
+  (650/500 MHz). Dispatched `(cellGcmSys, NID_CELL_GCM_INIT2_X_B70B4AD3)` to
+  `hle_cell_gcm_init2`.
+- `hle_cell_gcm_init2` follows RPCS3 `cellGcmInitInternal` for
+  `is_main_memory=0`: validates a mapped 4-byte-aligned context pointer (null ->
+  `INVALID_VALUE`, misaligned -> `INVALID_ALIGNMENT`, unmapped -> loud
+  `Execution` error), checks for already-mapped target pages and that the
+  page-rounded local+context mapping fits the 256 MiB budget before mapping
+  any page (failure -> loud `Execution`/`Unsupported` error with no partial
+  mapping), maps `4096 + max(cmdSize, 32768)` bytes at `0xC0000000`
+  (`0x301000` for the real `0x300000` command size) and a context page at
+  `0x6E000000`, writes big-endian `CellGcmContextData`
+  `{begin=0xC0001000, end=0xC0007FFC, current=0xC0001000, callback=0}` there,
+  writes `0x6E000000` to `*context` (low 32 bits of r3), records
+  `CellGcmConfig` (local/io address `0xC0000000`, local size from SDK
+  `gcm_local_memory_size`: `0x210001` -> `0x0F200000`, ioSize, 650/500 MHz),
+  stores `Ppc64::gcm` (config and context address; the context data stays in
+  guest memory) and returns 0. `is_main_memory != 0` fails loudly with
+  `Error::Unsupported`; no RSX device context, FIFO/control register, overflow
+  callback, interrupt thread or full local-memory mapping exists.
+- `imports.rs`: added `NID_CELL_GCM_MAP_EA_IO_ADDRESS = 0x6344_1cb4` and its
+  `cellGcmMapEaIoAddress` name for the next fail-loud error.
+- Added three `exec::tests` tests:
+  `hle_cell_gcm_init2_writes_context_and_config` (high 32 bits of r3 ignored,
+  `*context`, big-endian context fields, mapped boundary, next page unmapped,
+  state context address and config),
+  `hle_cell_gcm_init2_validates_pointer_and_rejects_main_memory` (null,
+  misaligned, unmapped and `is_main_memory=1` cases with no side effects on
+  errors), and `hle_cell_gcm_init2_handles_edge_cmd_sizes_sdk_io_and_failures`
+  (SDK thresholds/fallback, small cmdSize fallback, nonzero ioSize, local and
+  context page collisions, and oversized cmdSize exceeding the memory budget
+  with no partial mapping).
+- Real EBOOT: `ps3-run /tmp/playbox-eboot.bin --disc <gta4 iso> --dkey <dkey>
+  --max-steps 100000000` calls `cellGcmInit2_xB70B4AD3(0x19f4e30, 0x300000,
+  0, 0, 0)` at 70,486,573 instructions; it returns 0. Execution continues to
+  70,486,597 instructions and stops at `cellGcmSys` NID `0x63441cb4`
+  (`cellGcmMapEaIoAddress`, stub `0xe765ac`, HLE PC `0x3f010130`, LR
+  `0xa15fb4`; r3=`0x40000000` main-memory address, r4=0 I/O offset,
+  r5=`0x0d000000` 208 MiB size, r6=0, r7=0). A rerun after the collision/budget
+  hardening reaches the same stop.
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/PS3_RESEARCH.md`
+  (section 8h), `docs/GTA_IV_ANALYSIS.md`, `crates/tombox-ps3/src/boot.rs`
+  preflight wording, `installer/notice.rtf` and `docs/DECISIONS.md`
+  (PS3-ADR-027).
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (210 unit
+  tests, 4 integration tests), builds pass, and `git diff --check` passes;
+  temporary EBOOT deleted before the final reply.
+
+---
+
+## 2026-12-20 — Minimal cellGcmMapEaIoAddress; real EBOOT to cellGcmGetConfiguration
+
+### Changes
+
+- `ppc.rs`: added `CELL_GCM_ERROR_FAILURE`, `CELL_GCM_PAGE_SIZE`,
+  `CELL_GCM_EA_PAGE_COUNT`, `CELL_GCM_IO_PAGE_COUNT`,
+  `CELL_GCM_MAIN_MEMORY_SIZE`, `CELL_GCM_MAX_IO_MAP_SIZE` and
+  `CELL_GCM_UNMAPPED_PAGE`; `CellGcmState` gained internal `ea_to_io` (0xC00)
+  and `io_to_ea` (0x200) `u16` page tables initialized to `0xFFFF` and no
+  longer derives `Copy`. Added `hle_cell_gcm_map_ea_io_address` and dispatch
+  for NID `0x63441cb4` (`cellGcmMapEaIoAddress`). The handler checks nonzero
+  `size`, 1 MiB-aligned `ea`/`io`/`size` and initialized GCM state (`0x802100ff`),
+  then `size <= 0x20000000`, `io + size <= 0x10000000`, no 32-bit `ea + size`
+  overflow, EA page range inside 0xC00, IO page range inside 0x200 and the
+  whole EA range mapped (`CELL_EINVAL` `0x80010002`). Overlapping/duplicate
+  remap fails loudly with `Error::Unsupported` before any state change; a
+  valid call records each 1 MiB page in both tables and returns 0. No
+  guest-visible offset table, address translation, IO space or unmap exists.
+- `imports.rs`: updated the `NID_CELL_GCM_MAP_EA_IO_ADDRESS` comment and
+  added `NID_CELL_GCM_GET_CONFIGURATION = 0xe315a0b2` with name
+  `cellGcmGetConfiguration` for the next fail-loud error.
+- Added two `exec::tests` tests:
+  `hle_cell_gcm_map_ea_io_address_records_pages` (two mappings plus an
+  `ea=0`/`io=0` mapping, page entries and untouched sentinels) and
+  `hle_cell_gcm_map_ea_io_address_validates_args_and_rejects_overlap` (before
+  init, zero size and misaligned `ea`/`io`/`size`, IO/size/EA/overflow range
+  and unmapped-EA errors, EA-only and IO-only collision loud errors with
+  unchanged tables); existing GCM init tests borrow `cpu.gcm` because
+  `CellGcmState` is no longer `Copy`.
+- Real EBOOT: `ps3-run /tmp/playbox-eboot.bin --disc <gta4 iso> --dkey <dkey>
+  --max-steps 100000000` calls
+  `cellGcmMapEaIoAddress(0x40000000, 0, 0x0d000000)` at 70,486,597
+  instructions; it returns 0. Execution continues to 70,486,611 instructions
+  and stops loudly at `cellGcmSys` NID `0xe315a0b2`
+  (`cellGcmGetConfiguration`, stub `0xe766cc`, HLE PC `0x3f010154`, LR
+  `0xa15fc8`; r3=`0x7ffefa48` output config pointer, r4=0, r5=`0x0d000000`,
+  r6=0, r7=0), exit 1.
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`,
+  `docs/GTA_IV_ANALYSIS.md`, `docs/PS3_RESEARCH.md` (section 8i),
+  `crates/tombox-ps3/src/boot.rs` preflight wording, `installer/notice.rtf`
+  and `docs/DECISIONS.md` (PS3-ADR-028).
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (212 unit
+  tests, 4 integration tests), release builds of `ps3-run`, `ps3-boot` and
+  `playbox-launcher` pass, and `git diff --check` passes; temporary EBOOT
+  deleted before the final reply.
+
+---
+
+## 2026-12-20 — Minimal cellGcmGetConfiguration; real EBOOT to cellGcmGetControlRegister
+
+### Changes
+
+- `ppc.rs`: added `CELL_GCM_CONFIG_SIZE` (24 bytes), updated `CellGcmConfig`
+  and module docs, and added `hle_cell_gcm_get_configuration` with dispatch
+  for NID `0xe315a0b2`. The RPCS3 getter returns void (leaves r3 unchanged),
+  is a no-op before GCM init even for null/unmapped pointers, and after init
+  checks the 32-bit output pointer (non-null, 4-byte aligned, 24-byte range
+  mapped; else loud `Error::Execution` with no partial write because the API
+  has no error return), then writes the six big-endian `CellGcmConfig` fields
+  (`localAddress`, `ioAddress`, `localSize`, `ioSize`, `memoryFrequency`,
+  `coreFrequency`) recorded by `cellGcmInit2_xB70B4AD3`.
+- `imports.rs`: updated the `NID_CELL_GCM_GET_CONFIGURATION` comment and added
+  `NID_CELL_GCM_GET_CONTROL_REGISTER = 0xa547adde` with name
+  `cellGcmGetControlRegister` for the next fail-loud error.
+- Added two `exec::tests` tests:
+  `hle_cell_gcm_get_configuration_writes_config_after_init` (SDK `0x0022_0000`
+  and ioSize `0x0040_0000`, high 32 bits of r3 ignored, exact 24-byte
+  big-endian layout, sentinel after the struct untouched, exit code equals
+  the low 32 bits of the unchanged r3 `0x11f00`) and
+  `hle_cell_gcm_get_configuration_handles_uninitialized_and_invalid_pointers`
+  (before-init no-ops for mapped and unmapped pointers; after-init null,
+  misaligned, unmapped and page-crossing ranges fail loudly with no partial
+  write).
+- Real EBOOT: `ps3-run /tmp/playbox-eboot.bin --disc <gta4 iso> --dkey <dkey>
+  --max-steps 100000000` calls `cellGcmGetConfiguration(0x7ffefa48)` at
+  70,486,611 instructions; it returns void and writes the recorded config.
+  Execution continues to 70,486,622 instructions and stops loudly at
+  `cellGcmSys` NID `0xa547adde` (`cellGcmGetControlRegister`, stub `0xe7662c`,
+  HLE PC `0x3f010140`, LR `0xa15fd0`; r3=`0x7ffefa48`, r4=0,
+  r5=`0x0d000000`, r6=0, r7=0), exit 1.
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`,
+  `docs/GTA_IV_ANALYSIS.md`, `docs/PS3_RESEARCH.md` (section 8j),
+  `crates/tombox-ps3/src/boot.rs` preflight wording, `installer/notice.rtf`
+  and `docs/DECISIONS.md` (PS3-ADR-029).
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (214 unit
+  tests, 4 integration tests), release builds of `ps3-run`, `ps3-boot` and
+  `playbox-launcher` pass, and `git diff --check` passes; temporary EBOOT
+  deleted before the final reply.
+
+---
+
+## 2026-12-20 — Minimal cellGcmGetControlRegister; real EBOOT to cellGcmGetLabelAddress
+
+### Changes
+
+- `ppc.rs`: added `CELL_GCM_CONTROL_OFFSET` (`0x40`),
+  `CELL_GCM_CONTROL_ADDR` (`0x6E000040`, in the synthetic context page),
+  `CELL_GCM_INITIAL_FIFO_OFFSET` (`0x1000`), `CELL_GCM_INITIAL_REF`
+  (`0xffffffff`) and `hle_cell_gcm_get_control_register` with dispatch for NID
+  `0xa547adde`; added `control_addr` to `CellGcmState`. The RPCS3 getter takes
+  no arguments and returns `gcm_info.control_addr`; this handler returns 0
+  before init and, after init, the recorded `control_addr` in r3 with the high
+  32 bits cleared. `cellGcmInit2_xB70B4AD3` now initializes big-endian
+  `CellGcmControl` (`put`/`get`/`ref` = `0x1000`/`0x1000`/`0xffffffff`) at
+  `0x6E000040`; there is no RSX FIFO consumer, so guest writes change memory
+  only.
+- `imports.rs`: updated the `NID_CELL_GCM_GET_CONTROL_REGISTER` comment and
+  added `NID_CELL_GCM_GET_LABEL_ADDRESS = 0xf80196c1` with name
+  `cellGcmGetLabelAddress` for the next fail-loud error.
+- Added two `exec::tests` tests:
+  `hle_cell_gcm_get_control_register_returns_initialized_control_address`
+  (init, guest saves the control words and writes a `ref` sentinel
+  `0x11223344`, garbage r3 before the call, exit code equals low 32 bits
+  `0x6E000040`, stored full 64-bit r3 is zero-extended, saved initial words
+  are big-endian `put`/`get` = `0x1000` and `ref` = `0xffffffff`, mapped
+  address keeps the `ref` sentinel after the getter, state records
+  `context_addr`/`control_addr`) and
+  `hle_cell_gcm_get_control_register_before_init_returns_zero` (returns 0
+  before init, GCM stays uninitialized, synthetic page not mapped).
+- Real EBOOT: `ps3-run /tmp/playbox-eboot.bin --disc <gta4 iso> --dkey <dkey>
+  --max-steps 100000000` calls `cellGcmGetControlRegister()` (no arguments)
+  at the earlier stop count; it returns `0x6E000040` in r3. Execution
+  continues to 70,486,737 instructions and stops loudly at `cellGcmSys` NID
+  `0xf80196c1` (`cellGcmGetLabelAddress`, stub `0xe766ec`, HLE PC
+  `0x3f010158`, LR `0xa16080`; r3=0x40, r4=1, r5=1, r6=`0x19f9db0`, r7=1),
+  exit 1.
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`,
+  `docs/GTA_IV_ANALYSIS.md`, `docs/PS3_RESEARCH.md` (section 8k),
+  `crates/tombox-ps3/src/boot.rs` preflight wording, `installer/notice.rtf`
+  and `docs/DECISIONS.md` (PS3-ADR-030).
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (216 unit
+  tests, 4 integration tests), release builds of `ps3-run`, `ps3-boot` and
+  `playbox-launcher` pass, and `git diff --check` passes; temporary EBOOT
+  deleted before the final reply.
+
+---
+
+## 2026-12-20 — Minimal cellGcmGetLabelAddress; real EBOOT to cellSysutil cellVideoOutGetState
+
+### Changes
+
+- `ppc.rs`: added `CELL_GCM_LABEL_ADDR` (`0x6E001000`, synthetic reports/label
+  page = context page + 4 KiB), `CELL_GCM_LABEL_STRIDE` (`0x10`), `label_addr`
+  in `CellGcmState`, dispatch for NID `0xf80196c1` and
+  `hle_cell_gcm_get_label_address`. RPCS3 returns `fw.label_addr + 0x10 * u8
+  index`; the handler returns `label_addr + 0x10 * (r3 as u8)` in r3 with the
+  high 32 bits cleared, so all 256 `u8` indices resolve to mapped 16-byte slots
+  in `0x6E001000..=0x6E001FF0`. `cellGcmInit2_xB70B4AD3` maps the zeroed label
+  page, counts it and the context page in the 256 MiB memory limit, and fails
+  loudly before any mapping if the label page is already mapped. Before init
+  the getter fails loudly with `Error::Execution` because no label page is
+  mapped (RPCS3 has no init guard). Labels are plain writable guest memory; no
+  RSX consumer reads or writes them.
+- `imports.rs`: marked `NID_CELL_GCM_GET_LABEL_ADDRESS` implemented and added
+  `NID_CELL_SYSUTIL_VIDEO_OUT_GET_STATE = 0x887572d5` with name
+  `cellVideoOutGetState` for `cellSysutil` (RPCS3 `cellVideoOut.cpp`
+  `cellSysutil_VideoOut_init` registers it under `cellSysutil`; psdevwiki
+  `Nids.txt` maps the NID; not implemented yet).
+- Added two `exec::tests` tests:
+  `hle_cell_gcm_get_label_address_returns_mapped_u8_slots_after_init`
+  (garbage high r3 bits for indices 0, 0x40 and 0xff; stored full 64-bit r3
+  values are zero-extended `0x6E001000`, `0x6E001400`, `0x6E001FF0`; exit code
+  equals low 32 bits; first and last slots mapped/zero; guest `stw` writes
+  `0xcafebabe` to slot 0x40 and reads it back; state records
+  `context_addr`/`control_addr`/`label_addr`) and
+  `hle_cell_gcm_get_label_address_before_init_fails_loudly` (loud
+  `Error::Execution`, GCM stays `None`, label page stays unmapped).
+  `hle_cell_gcm_init2_writes_context_and_config` also checks the label page is
+  mapped/zeroed with the next page unmapped and records `label_addr`;
+  `hle_cell_gcm_init2_handles_edge_cmd_sizes_sdk_io_and_failures` also checks
+  an already-mapped label page fails loudly before any mapping and a near-limit
+  `cmdSize` where local memory plus the context page fit but the label page
+  pushes the total past the 256 MiB limit fails with `Error::Unsupported`
+  before any mapping.
+- Real EBOOT: `ps3-run /tmp/playbox-eboot.bin --disc <gta4 iso> --dkey <dkey>
+  --max-steps 100000000` calls `cellGcmGetLabelAddress(0x40)` at 70,486,737
+  instructions (stub `0xe766ec`, HLE PC `0x3f010158`, LR `0xa16080`); it
+  returns `0x6E001400` in r3. Execution continues to 70,487,361 instructions
+  and stops loudly at `cellSysutil` NID `0x887572d5` (`cellVideoOutGetState`,
+  stub `0xe7680c`, HLE PC `0x3f01017c`, LR `0xa16278`; r3=0, r4=0,
+  r5=`0x7ffefa18`, r6=`0x11d6040`, r7=0), exit 1.
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`,
+  `docs/GTA_IV_ANALYSIS.md`, `docs/PS3_RESEARCH.md` (section 8l),
+  `crates/tombox-ps3/src/boot.rs` preflight wording, `installer/notice.rtf`
+  and `docs/DECISIONS.md` (PS3-ADR-031).
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (218 unit
+  tests, 4 integration tests), release builds of `ps3-run`, `ps3-boot` and
+  `playbox-launcher` pass, and `git diff --check` passes; temporary EBOOT
+  deleted before the final reply.
+
+---
+
+## 2026-12-20 — Minimal cellSysutil cellVideoOutGetState; real EBOOT to cellVideoOutGetResolution
+
+### Changes
+
+- `ppc.rs`: added `CELL_VIDEO_OUT_STATE_SIZE`/modeled state constants and
+  `hle_cell_video_out_get_state`, dispatch arm for `cellSysutil` NID
+  `0x887572d5`. Primary output `(0, 0)` writes a fixed 16-byte big-endian
+  `CellVideoOutState` (enabled 0, RGB 1, six zero reserved bytes, 720p
+  resolutionId 2, progressive scan 1, conversion none 0, 16:9 aspect 2, two
+  zero reserved bytes, 59.94 Hz refresh 1) and returns 0. Null state returns
+  `CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER` `0x8002b222` before other checks;
+  primary deviceIndex >= 1 or secondary returns
+  `CELL_VIDEO_OUT_ERROR_DEVICE_NOT_FOUND` `0x8002b224`; other videoOut returns
+  `CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT` `0x8002b225`; an unmapped
+  16-byte output fails loudly with `Error::Execution`; high 32 bits of r3-r5
+  are ignored. No video backend exists.
+- `imports.rs`: marked `NID_CELL_SYSUTIL_VIDEO_OUT_GET_STATE` implemented and
+  added `NID_CELL_SYSUTIL_VIDEO_OUT_GET_RESOLUTION = 0xe558748d` with name
+  `cellVideoOutGetResolution` for `cellSysutil` (RPCS3 `cellVideoOut.cpp`
+  registers it; psdevwiki `Nids.txt` maps the NID; not implemented yet).
+- Added three `exec::tests` tests:
+  `hle_cell_video_out_get_state_writes_modeled_primary_state`,
+  `hle_cell_video_out_get_state_validates_parameters` and
+  `hle_cell_video_out_get_state_unmapped_state_fails_loudly`; 221 unit tests
+  and 4 integration tests pass.
+- Real EBOOT: `ps3-run ... --max-steps 100000000` calls `cellVideoOutGetState(0,
+  0, 0x7ffefa18)` at 70,487,361 instructions (stub `0xe7680c`, HLE PC
+  `0x3f01017c`, LR `0xa16278`); it returns 0 and writes the modeled 16-byte
+  state. Execution continues 13 instructions to 70,487,374 and stops loudly at
+  `cellSysutil` NID `0xe558748d` (`cellVideoOutGetResolution`, stub `0xe768ec`,
+  HLE PC `0x3f010198`, LR `0xa16288`; r3=2, r4=`0x7ffefa10`, r5=`0x7ffefa18`,
+  r6=`0x11d6040`, r7=0), exit 1.
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/GTA_IV_ANALYSIS.md`,
+  `docs/PS3_RESEARCH.md` (section 8m), `crates/tombox-ps3/src/boot.rs`
+  preflight wording, `installer/notice.rtf` and `docs/DECISIONS.md`
+  (PS3-ADR-032).
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (221 unit
+  tests, 4 integration tests), release builds of `ps3-run`, `ps3-boot` and
+  `playbox-launcher` pass, and `git diff --check` passes; temporary EBOOT
+  deleted before the final reply.
+
+---
+
+## 2026-12-20 — Minimal cellSysutil cellVideoOutGetResolution; real EBOOT to cellVideoOutGetResolutionAvailability
+
+### Changes
+
+- `ppc.rs`: added `CELL_VIDEO_OUT_RESOLUTION_SIZE`/resolution ID constants and
+  `cell_video_out_resolution` (RPCS3 `_IntGetResolutionInfo` table: 23 IDs,
+  including raw IDs 0x64/0x82/0x83/0x92/0xa1), plus
+  `hle_cell_video_out_get_resolution` and a dispatch arm for `cellSysutil` NID
+  `0xe558748d`. Low 32 bits of r3/r4 are resolutionId and the 4-byte
+  `CellVideoOutResolution *resolution` pointer (high 32 bits ignored). Null
+  pointer returns `ILLEGAL_PARAMETER` `0x8002b222` first; known IDs write
+  big-endian `u16 width`/`u16 height` and return 0; unknown IDs return
+  `ILLEGAL_PARAMETER` `0x8002b222` without writing; an unmapped 4-byte output
+  for a known ID fails loudly with `Error::Execution`. No video backend exists.
+- `imports.rs`: marked `NID_CELL_SYSUTIL_VIDEO_OUT_GET_RESOLUTION` implemented
+  and added `NID_CELL_SYSUTIL_VIDEO_OUT_GET_RESOLUTION_AVAILABILITY =
+  0xa322db75` with name `cellVideoOutGetResolutionAvailability` for
+  `cellSysutil` (RPCS3 `cellVideoOut.cpp` registers it; ps3ida `fnids.idh` and
+  the psdevwiki VSH export list map the NID; not implemented yet).
+- Added four `exec::tests` tests:
+  `hle_cell_video_out_get_resolution_writes_modeled_resolution`,
+  `hle_cell_video_out_get_resolution_maps_supported_ids`,
+  `hle_cell_video_out_get_resolution_validates_parameters` and
+  `hle_cell_video_out_get_resolution_unmapped_resolution_fails_loudly`;
+  225 unit tests and 4 integration tests pass.
+- Real EBOOT: `ps3-run ... --max-steps 100000000` calls
+  `cellVideoOutGetResolution(2, 0x7ffefa10)` at 70,487,374 instructions (stub
+  `0xe768ec`, HLE PC `0x3f010198`, LR `0xa16288`); it returns 0 and writes the
+  modeled 4-byte 1280x720 resolution. Execution continues 69 instructions to
+  70,487,443 and stops loudly at `cellSysutil` NID `0xa322db75`
+  (`cellVideoOutGetResolutionAvailability`, stub `0xe7688c`, HLE PC
+  `0x3f01018c`, LR `0xa16300`; r3=0, r4=2, r5=2, r6=0, r7=0), exit 1.
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/GTA_IV_ANALYSIS.md`,
+  `docs/PS3_RESEARCH.md` (section 8n), `crates/tombox-ps3/src/boot.rs`
+  preflight wording, `installer/notice.rtf` and `docs/DECISIONS.md`
+  (PS3-ADR-033).
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (225 unit
+  tests, 4 integration tests), release builds of `ps3-run`, `ps3-boot` and
+  `playbox-launcher` pass, and `git diff --check` passes; temporary EBOOT
+  deleted before the final reply.
+
+---
+
+## 2026-12-20 — Minimal cellSysutil cellVideoOutGetResolutionAvailability; real EBOOT to cellGcmSetFlipMode
+
+### Changes
+
+- `ppc.rs`: added `CELL_VIDEO_OUT_ASPECT_AUTO` and
+  `hle_cell_video_out_get_resolution_availability` plus a dispatch arm for
+  `cellSysutil` NID `0xa322db75`. Low 32 bits of r3-r6 are videoOut,
+  resolutionId, aspect and option (high 32 bits and r7 ignored). For valid
+  videoOut, r3 is a boolean (0 or 1), not an error: primary output 0 returns
+  1 only for resolutionId 720 (2) with aspect AUTO (0) or modeled 16:9 (2);
+  all other resolution IDs/aspects and secondary output 1 return 0; other
+  videoOut returns `UNSUPPORTED_VIDEO_OUT` `0x8002b225`. `option` is ignored,
+  no guest memory is accessed, stereo is disabled (3D/dualview IDs stay 0),
+  and no video backend exists.
+- `imports.rs`: marked `NID_CELL_SYSUTIL_VIDEO_OUT_GET_RESOLUTION_AVAILABILITY`
+  implemented and added `NID_CELL_GCM_SET_FLIP_MODE = 0x4ae8d215` with name
+  `cellGcmSetFlipMode` for `cellGcmSys` (RPCS3 `cellGcmSys.cpp`
+  `REG_FUNC(cellGcmSys, cellGcmSetFlipMode)`; ps3ida `fnids.idh` and the
+  psdevwiki VSH export list agree; not implemented yet).
+- Added three `exec::tests` tests:
+  `hle_cell_video_out_get_resolution_availability_accepts_modeled_primary_mode`,
+  `hle_cell_video_out_get_resolution_availability_rejects_unavailable_modes`
+  and
+  `hle_cell_video_out_get_resolution_availability_rejects_unsupported_video_out`;
+  228 unit tests and 4 integration tests pass.
+- Real EBOOT: `ps3-run ... --max-steps 100000000` calls
+  `cellVideoOutGetResolutionAvailability(0, 2, 2, 0)` at 70,487,443
+  instructions (stub `0xe7688c`, HLE PC `0x3f01018c`, LR `0xa16300`); it
+  returns 1 for the modeled primary 720p 16:9 mode. Execution continues 92
+  instructions to 70,487,535 and stops loudly at `cellGcmSys` NID `0x4ae8d215`
+  (`cellGcmSetFlipMode`, stub `0xe7658c`, HLE PC `0x3f01012c`, LR `0xa16464`;
+  r3=2 (VSYNC), r4=`0x500`, r5=`0x2d0`, r6=`0x19f4ebc`, r7=`0x19f4ec0`),
+  exit 1.
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/GTA_IV_ANALYSIS.md`,
+  `docs/PS3_RESEARCH.md` (section 8o), `crates/tombox-ps3/src/boot.rs`
+  preflight wording, `installer/notice.rtf` and `docs/DECISIONS.md`
+  (PS3-ADR-034).
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (228 unit
+  tests, 4 integration tests), release builds of `ps3-run`, `ps3-boot` and
+  `playbox-launcher` pass, and `git diff --check` passes; temporary EBOOT
+  deleted before the final reply.
+
+---
+
+## 2026-12-20 — Minimal cellGcmSys cellGcmSetFlipMode; real EBOOT to cellGcmSetDisplayBuffer
+
+### Changes
+
+- `ppc.rs`: added `hle_cell_gcm_set_flip_mode` and a dispatch arm for
+  `cellGcmSys` NID `0x4ae8d215`, plus `CELL_GCM_DISPLAY_VSYNC = 2` and a
+  `Ppc64::requested_vsync` boolean independent of GCM init. Low 32 bits of r3
+  are mode; high 32 bits ignored; stores `requested_vsync = (mode == 2)` and
+  clears it for all other modes. Leaves all 64 bits of r3 unchanged, checks
+  no GCM init, returns no error, accesses no guest memory, and no RSX backend
+  consumes the boolean.
+- `imports.rs`: marks NID `0x4ae8d215` implemented and adds next
+  `cellGcmSys` NID `0xa53d12ae` as `cellGcmSetDisplayBuffer` (RPCS3
+  `cellGcmSys.cpp` `REG_FUNC(cellGcmSys, cellGcmSetDisplayBuffer)`; ps3ida
+  `fnids.idh` agrees; not implemented yet).
+- Added `hle_cell_gcm_set_flip_mode_tracks_requested_vsync` covering NID name
+  mappings, VSYNC and non-VSYNC modes, high-bit masking, r3 preservation,
+  before/after GCM init and no GCM state/memory creation; 229 unit tests and
+  4 integration tests pass.
+- Real EBOOT: `ps3-run ... --max-steps 100000000` calls `cellGcmSetFlipMode(2)`
+  at 70,487,535 instructions (stub `0xe7658c`, HLE PC `0x3f01012c`, LR
+  `0xa16464`; r3=2 (VSYNC), r4=`0x500`, r5=`0x2d0`, r6=`0x19f4ebc`,
+  r7=`0x19f4ec0`), which records `requested_vsync=true`. Execution continues
+  28,889 instructions to 70,516,424 and stops loudly at `cellGcmSys` NID
+  `0xa53d12ae` (`cellGcmSetDisplayBuffer`, stub `0xe7660c`, HLE PC
+  `0x3f01013c`, LR `0xa1667c`; r3=0 id, r4=`0x400000` offset, r5=`0x1400`
+  pitch, r6=`0x500` width, r7=`0x2d0` height), exit 1.
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/GTA_IV_ANALYSIS.md`,
+  `docs/PS3_RESEARCH.md` (section 8p), `crates/tombox-ps3/src/boot.rs`
+  preflight wording, `installer/notice.rtf` and `docs/DECISIONS.md`
+  (PS3-ADR-035).
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (229 unit
+  tests, 4 integration tests), release builds of `ps3-run`, `ps3-boot` and
+  `playbox-launcher` pass, and `git diff --check` passes; temporary EBOOT
+  deleted before the final reply.
+
+---
+
+## 2026-12-20 — Minimal cellGcmSys cellGcmSetDisplayBuffer; real EBOOT to cellSysutil cellVideoOutConfigure
+
+### Changes
+
+- `ppc.rs`: added `CELL_GCM_MAX_DISPLAY_BUFFERS = 8`,
+  `CellGcmDisplayInfo { offset, pitch, width, height }`, and
+  `CellGcmState.display_buffers` / `display_buffers_count` (zeroed at init);
+  added `hle_cell_gcm_set_display_buffer` and dispatch arm for `cellGcmSys` NID
+  `0xa53d12ae`. Low 8 bits of r3 are id; low 32 bits of r4-r7 are
+  offset/pitch/width/height; high bits ignored. `id > 7` returns
+  `CELL_GCM_ERROR_FAILURE` `0x802100ff` first (also before init); a valid call
+  before init fails loudly ("GCM is not initialized"); after init it records
+  the slot, raises the count to at least `id + 1`, and returns 0. No
+  guest-visible display-info array or RSX consumer exists.
+- `imports.rs`: marks NID `0xa53d12ae` implemented and adds next `cellSysutil`
+  NID `0x0bae8772` as `cellVideoOutConfigure` (RPCS3 `cellVideoOut.cpp`
+  signature; ps3ida `fnids.idh` agrees; not implemented yet).
+- Added `hle_cell_gcm_set_display_buffer_records_slots_and_count` and
+  `hle_cell_gcm_set_display_buffer_validates_id_and_requires_init` covering
+  NID name mappings, slot writes/overwrites, count high-water behavior, high
+  bit masking, `id > 7` errors, loud pre-init failure, and invalid calls leaving
+  state unchanged; 231 unit tests and 4 integration tests pass.
+- Real EBOOT: `ps3-run ... --max-steps 100000000` calls
+  `cellGcmSetDisplayBuffer(0, 0x400000, 0x1400, 0x500, 0x2d0)` at 70,516,424
+  instructions (stub `0xe7660c`, HLE PC `0x3f01013c`, LR `0xa1667c`; r3=0 id,
+  r4=`0x400000` offset, r5=`0x1400` pitch, r6=`0x500` width, r7=`0x2d0`
+  height), which returns 0 and records display buffer 0. Execution continues
+  87 instructions to 70,516,511 and stops loudly at `cellSysutil` NID
+  `0x0bae8772` (`cellVideoOutConfigure`, stub `0xe7676c`, HLE PC `0x3f010168`,
+  LR `0xa16718`; r3=0 videoOut, r4=`0x7ffefa28` config pointer, r5=0 option,
+  r6=1 waitForEvent, r7=`0x2d0`), exit 1.
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/GTA_IV_ANALYSIS.md`,
+  `docs/PS3_RESEARCH.md` (section 8q), `crates/tombox-ps3/src/boot.rs`
+  preflight wording, `installer/notice.rtf` and `docs/DECISIONS.md`
+  (PS3-ADR-036).
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (231 unit
+  tests, 4 integration tests), release builds of `ps3-run`, `ps3-boot` and
+  `playbox-launcher` pass, and `git diff --check` passes; temporary EBOOT
+  deleted before the final reply.
+
+---
+
+## 2026-12-20 — Minimal cellSysutil cellVideoOutConfigure; real EBOOT to cellGcmSys cellGcmAddressToOffset
+
+### Changes
+
+- `ppc.rs`: added `CELL_VIDEO_OUT_CONFIGURATION_SIZE = 16`,
+  `CELL_VIDEO_OUT_ASPECT_4_3 = 1`, `ILLEGAL_CONFIGURATION`,
+  `UNSUPPORTED_DISPLAY_MODE`, `CellVideoOutConfig` and
+  `Ppc64.video_out_config`; added `hle_cell_video_out_configure` and a
+  dispatch arm for `cellSysutil` NID `0x0bae8772`. Low 32 bits of r3-r6 are
+  videoOut, config pointer, option and waitForEvent; high bits ignored. The
+  handler checks in RPCS3 order: null config -> `ILLEGAL_PARAMETER`
+  `0x8002b222`; zero pitch -> `PARAMETER_OUT_OF_RANGE` `0x8002b223`;
+  resolutionId 0x92/0xa1 -> `ILLEGAL_CONFIGURATION` `0x8002b221`; unknown ID or
+  ID >= 0x81 with stereo disabled -> `UNSUPPORTED_DISPLAY_MODE` `0x8002b226`.
+  Success records resolutionId/format/pitch and resolved aspect (4:3 stays
+  4:3, AUTO/unknown becomes modeled 16:9), sets `requested_vsync = true` and
+  returns 0; `videoOut`, `option`, `waitForEvent`, format and aspect are not
+  validated and `option` is never dereferenced. An unmapped 16-byte config
+  fails loudly. `cellVideoOutGetState` now reports the recorded
+  resolutionId/aspect for primary device 0, defaulting to 720p/16:9.
+- `imports.rs`: marks NID `0x0bae8772` implemented and adds the next
+  `cellGcmSys` NID `0x21ac3697` as `cellGcmAddressToOffset` (RPCS3
+  `REG_FUNC(cellGcmSys, cellGcmAddressToOffset)`, ps3ida `fnids.idh` and
+  sp00nznet flow `imports.json` agree; not implemented yet).
+- Added four `exec::tests` tests:
+  `hle_cell_video_out_configure_records_config_and_updates_state`,
+  `hle_cell_video_out_configure_accepts_normal_modes_and_resolves_aspects`,
+  `hle_cell_video_out_configure_validates_config_order_and_state` and
+  `hle_cell_video_out_configure_unmapped_config_fails_loudly`; 235 unit tests
+  and 4 integration tests pass.
+- Real EBOOT: `ps3-run ... --max-steps 100000000` reaches
+  `cellVideoOutConfigure(0, 0x7ffefa28, 0, 1)` at 70,516,511 instructions
+  (stub `0xe7676c`, HLE PC `0x3f010168`, LR `0xa16718`; r3=0 videoOut,
+  r4=`0x7ffefa28` config pointer, r5=0 option, r6=1 waitForEvent, r7=`0x2d0`);
+  it is accepted and no longer stops execution. Execution continues 59,471
+  instructions to 70,575,982 and stops loudly at `cellGcmSys` NID `0x21ac3697`
+  (`cellGcmAddressToOffset`, stub `0xe7652c`, HLE PC `0x3f010120`, LR
+  `0xa0a358`; r3=`0xc0b08000` address, r4=`0x40087604` offset pointer,
+  r5=`0x40087980`, r6=`0x40087980`, r7=`0x40087940`, r8=`0x40087940`,
+  r9=`0x40087600`, r10=`0x40087980`, r11=`0x40087600`, r12=`0x3f000240`,
+  r29=`0x400000`), exit 1.
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/GTA_IV_ANALYSIS.md`,
+  `docs/PS3_RESEARCH.md` (section 8r), `crates/tombox-ps3/src/boot.rs`
+  preflight wording, `installer/notice.rtf` and `docs/DECISIONS.md`
+  (PS3-ADR-037).
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (235 unit
+  tests, 4 integration tests), release builds of `ps3-run`, `ps3-boot` and
+  `playbox-launcher` pass, and `git diff --check` passes; temporary EBOOT
+  deleted before the final reply.
+
+---
+
+## 2026-12-20 - Minimal cellGcmSys cellGcmAddressToOffset
+
+### Changes
+
+- `ppc.rs`: added `hle_cell_gcm_address_to_offset` and a dispatch arm for
+  `cellGcmSys` NID `0x21ac3697`. Low 32 bits of r3/r4 are address and output
+  pointer (high bits ignored); before GCM init it fails loudly with
+  `Error::Execution("HLE cellGcmSys cellGcmAddressToOffset: GCM is not
+  initialized")`. `address - local_address` (32-bit wrapping) maps to local
+  offset when below `local_size`; otherwise the 1 MiB EA page `address >> 20`
+  indexes the `0xC00`-entry `ea_to_io` table and accepts `(io_page << 20) |
+  (address & 0xFFFFF)` only when `io_page << 20` is below `0x10000000` (256
+  MiB). An unmapped `0xffff` sentinel, an EA page outside the table or an IO
+  page at or above 256 MiB returns `CELL_GCM_ERROR_FAILURE` `0x802100ff` before
+  any output-pointer check and without writing `*offset`. Success writes the
+  big-endian u32 offset, returns 0 in r3, and fails loudly for a null or
+  unmapped 4-byte output range. No RSX IO space or consumer exists.
+- `imports.rs`: marks NID `0x21ac3697` implemented and promotes the next
+  blocker NID `0x68aaeba9` to
+  `pub const NID_CELL_SPURS_JOB_GUARD_INITIALIZE: u32 = 0x68aa_eba9`, named
+  `cellSpursJobGuardInitialize` in `nid_name` (no handler).
+- Added five `exec::tests` tests:
+  `hle_cell_gcm_address_to_offset_maps_local_and_main_memory`,
+  `hle_cell_gcm_address_to_offset_rejects_unmapped_addresses_before_output_checks`,
+  `hle_cell_gcm_address_to_offset_success_validates_output_pointer`,
+  `hle_cell_gcm_address_to_offset_before_init_fails_loudly` and
+  `hle_cell_gcm_address_to_offset_enforces_io_page_limit`; 240 unit tests and
+  4 integration tests pass.
+- Real EBOOT: `ps3-run ... --max-steps 100000000` calls
+  `cellGcmAddressToOffset(0xc0b08000, 0x40087604)` at 70,575,982 instructions
+  (stub `0xe7652c`, HLE PC `0x3f010120`, LR `0xa0a358`; r3=`0xc0b08000`
+  address, r4=`0x40087604` offset pointer, r5=`0x40087980`, r6=`0x40087980`,
+  r7=`0x40087940`, r8=`0x40087940`, r9=`0x40087600`, r10=`0x40087980`,
+  r11=`0x40087600`, r12=`0x3f000240`, r29=`0x400000`); it succeeds, writing
+  local offset `0x00b08000` big-endian to `0x40087604` and returning 0.
+  Execution continues 63,534 instructions to 70,639,516 and stops loudly at
+  `cellSpurs` NID `0x68aaeba9` (`cellSpursJobGuardInitialize`, stub `0xe76e8c`,
+  HLE PC `0x3f01024c`, LR `0xa0a774`; r3=`0x40087a00` job guard pointer,
+  r4=`0x4008c080`, r5=1, r6=0, r7=1, r8=4, r9=`0x7ffef950`, r10=5, r11=5,
+  r12=`0x3f000498`, r29=0), exit 1.
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/GTA_IV_ANALYSIS.md`,
+  `docs/PS3_RESEARCH.md` (section 8s), `crates/tombox-ps3/src/boot.rs`
+  preflight wording, `installer/notice.rtf`, `docs/DECISIONS.md` (PS3-ADR-038)
+  and the committed `AI_README.md` handoff.
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (240 unit
+  tests, 4 integration tests), `cargo build --release --locked -p tombox-ps3
+  --bin ps3-inspect --bin ps3-run --bin ps3-boot` passes, `cargo build --release
+  --locked -p tombox-launcher` passes, `cargo test --release --locked -p
+  tombox-launcher` passes (11 tests), and `git diff --check` passes; temporary
+  files deleted before the final reply. The commit also includes the
+  pre-existing uncommitted 2026-12-19/2026-12-20 PS3 work (`imports.rs`,
+  `spu.rs`, modified source and docs).

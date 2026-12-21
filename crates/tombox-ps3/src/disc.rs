@@ -830,18 +830,46 @@ impl Udf {
     }
 
     fn read_extents(&self, reader: &mut Reader, fe: &Fe, limit: usize) -> Result<Vec<u8>> {
-        let want = fe.info_len.min(limit as u64) as usize;
+        self.read_extents_at(reader, fe, 0, limit)
+    }
+
+    fn read_extents_at(
+        &self,
+        reader: &mut Reader,
+        fe: &Fe,
+        offset: u64,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        if offset > fe.info_len {
+            return Err(Error::Format(format!(
+                "UDF read offset {offset:#x} is past file size {:#x}",
+                fe.info_len
+            )));
+        }
+        let want = (fe.info_len - offset).min(limit as u64) as usize;
         let mut out = Vec::with_capacity(want.min(1 << 20));
         let mut remaining = want;
+        let mut logical = 0u64;
         for e in &fe.extents {
             if remaining == 0 {
                 break;
             }
-            let take = remaining.min(e.bytes as usize);
+            let extent_len = e.bytes as u64;
+            let extent_end = logical
+                .checked_add(extent_len)
+                .ok_or_else(|| Error::Format("UDF extent offset overflow".into()))?;
+            if extent_end <= offset {
+                logical = extent_end;
+                continue;
+            }
+            let skip = offset.saturating_sub(logical);
+            let take = remaining.min((extent_len - skip) as usize);
             if e.recorded {
                 let sector = self.map_block(e.part, e.block)?;
                 let off = sector
                     .checked_mul(SECTOR)
+                    .ok_or_else(|| Error::Format("UDF extent offset overflow".into()))?
+                    .checked_add(skip)
                     .ok_or_else(|| Error::Format("UDF extent offset overflow".into()))?;
                 let data = reader.read_at(off, take)?;
                 out.extend_from_slice(&data);
@@ -849,10 +877,11 @@ impl Udf {
                 out.resize(out.len() + take, 0);
             }
             remaining -= take;
+            logical = extent_end;
         }
         if out.len() < want {
             return Err(Error::Format(format!(
-                "UDF file extents hold {} bytes, file entry says {}",
+                "UDF file extents hold {} bytes from offset {offset:#x}, file entry says {}",
                 out.len(),
                 fe.info_len
             )));
@@ -1311,6 +1340,87 @@ impl DiscImage {
         }
     }
 
+    /// Look up a file or directory like [`DiscImage::stat`], returning
+    /// `Ok(None)` when a path component does not exist.
+    pub fn try_stat(&mut self, path: &str) -> Result<Option<FileInfo>> {
+        match self.stat(path) {
+            Ok(info) => Ok(Some(info)),
+            Err(Error::Format(msg)) if msg.starts_with("path not found:") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Read up to `len` bytes at byte `offset` from a file. Returns fewer
+    /// bytes when the range reaches end of file; an offset past end of file
+    /// fails loudly.
+    pub fn read_range(&mut self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        match self.fs {
+            FsKind::Udf => {
+                let (part, block) = self.resolve_udf(path)?;
+                let udf = self.udf.as_ref().unwrap();
+                let fe = udf.read_fe(&mut self.reader, part, block)?;
+                if fe.file_type == 4 {
+                    return Err(Error::Format(format!("{path} is a directory")));
+                }
+                if offset > fe.info_len {
+                    return Err(Error::Format(format!(
+                        "read offset {offset:#x} is past end of {path} ({} bytes)",
+                        fe.info_len
+                    )));
+                }
+                udf.read_extents_at(&mut self.reader, &fe, offset, len)
+            }
+            FsKind::Iso9660 => {
+                let e = self.resolve_iso(path)?;
+                if e.is_dir {
+                    return Err(Error::Format(format!("{path} is a directory")));
+                }
+                if offset > e.size {
+                    return Err(Error::Format(format!(
+                        "read offset {offset:#x} is past end of {path} ({} bytes)",
+                        e.size
+                    )));
+                }
+                let want = (e.size - offset).min(len as u64) as usize;
+                let mut out = Vec::with_capacity(want.min(1 << 20));
+                let mut logical = 0u64;
+                for &(lba, extent_bytes) in &e.extents {
+                    if out.len() == want {
+                        break;
+                    }
+                    let extent_len = extent_bytes as u64;
+                    let extent_end = logical
+                        .checked_add(extent_len)
+                        .ok_or_else(|| Error::Format("ISO9660 extent offset overflow".into()))?;
+                    if extent_end <= offset {
+                        logical = extent_end;
+                        continue;
+                    }
+                    let skip = offset.saturating_sub(logical);
+                    let take = (want - out.len()).min((extent_len - skip) as usize);
+                    if take > 0 {
+                        let off = (lba as u64)
+                            .checked_mul(SECTOR)
+                            .and_then(|n| n.checked_add(skip))
+                            .ok_or_else(|| {
+                                Error::Format("ISO9660 extent offset overflow".into())
+                            })?;
+                        out.extend_from_slice(&self.reader.read_at(off, take)?);
+                    }
+                    logical = extent_end;
+                }
+                if out.len() < want {
+                    return Err(Error::Format(format!(
+                        "ISO9660 file extents hold {} bytes, entry says {}",
+                        out.len(),
+                        e.size
+                    )));
+                }
+                Ok(out)
+            }
+        }
+    }
+
     /// Read up to `max_bytes` from the start of a file. Returns the bytes and
     /// the full file size.
     pub fn read_prefix(&mut self, path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64)> {
@@ -1648,6 +1758,20 @@ mod tests {
     }
 
     #[test]
+    fn udf_read_range_uses_file_offset_and_reports_errors() {
+        let p = temp_image("udf-range", &synthetic_udf());
+        let mut disc = DiscImage::open(&p).unwrap();
+        assert_eq!(disc.read_range("HELLO.TXT", 2, 5).unwrap(), b"llo w");
+        assert_eq!(disc.read_range("hello.txt", 10, 10).unwrap(), b"d");
+        assert_eq!(disc.read_range("HELLO.TXT", 11, 4).unwrap(), b"");
+        let err = disc.read_range("HELLO.TXT", 12, 1).unwrap_err();
+        assert!(err.to_string().contains("past end"), "{err}");
+        assert!(disc.read_range("missing.txt", 0, 1).is_err());
+        assert!(disc.read_range("", 0, 1).is_err());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
     fn rejects_non_disc_and_truncated_udf() {
         let p = temp_image("junk", &[0u8; 1024]);
         assert!(DiscImage::open(&p).is_err());
@@ -1791,6 +1915,23 @@ mod tests {
         assert!(err.contains("is 3 bytes; expected 16 raw bytes or 32 hexadecimal digits"), "{err}");
         let _ = std::fs::remove_file(&short);
         assert!(DiscKey::parse_spec("not-a-hex-key").is_err());
+    }
+
+    #[test]
+    fn try_stat_reports_files_directories_and_missing_paths() {
+        let img = synthetic_iso();
+        let path = temp_image("try-stat", &img);
+        let mut disc = DiscImage::open(&path).unwrap();
+        let file = disc.try_stat("HELLO.TXT").unwrap().unwrap();
+        assert!(!file.is_dir);
+        assert_eq!(file.size, 11);
+        let dir = disc.try_stat("SUB").unwrap().unwrap();
+        assert!(dir.is_dir);
+        assert!(disc.try_stat("MISSING.TXT").unwrap().is_none());
+        assert!(disc.try_stat("SUB/MISSING.TXT").unwrap().is_none());
+        let err = disc.stat("MISSING.TXT").unwrap_err();
+        assert!(err.to_string().starts_with("path not found:"), "{err}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -2,6 +2,9 @@
 //! plaintext SELF wrappers, PARAM.SFO, PS3_DISC.SFB, minimal ISO9660 disc
 //! images, RAGE package (RPF2/RPF3) archives and CgBinaryProgram shader blobs.
 
+use crate::crypto::{Aes128, Aes256};
+use crate::inflate::adler32;
+use crate::self_file::{APP_KEY_REVISION_1_ERK, APP_KEY_REVISION_1_RIV};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -39,6 +42,155 @@ pub fn or(ra: u32, rs: u32, rb: u32) -> u32 {
 }
 pub const SC: u32 = 0x4400_0002;
 pub const B_SELF: u32 = 0x4800_0000;
+
+/// Encode a PC-relative `bl` from `pc` to `target`.
+pub fn bl_to(pc: u32, target: u32) -> u32 {
+    let delta = ((target as i64 - pc as i64) >> 2) & 0x00ff_ffff;
+    (18 << 26) | ((delta as u32) << 2) | 1
+}
+
+// Fixed layout of the synthetic PS3 process fixture built by
+// [`prx_process_elf`] (data segment at 0x11000).
+pub const PRX_DATA_BASE: u32 = 0x11000;
+pub const PRX_TLS_VADDR: u64 = 0x11000;
+pub const PRX_TLS_FILESZ: u64 = 8;
+pub const PRX_TLS_MEMSZ: u64 = 0x18;
+pub const PRX_TLS_VALUE: u64 = 0x1122_3344_5566_7788;
+pub const PRX_MUTEX_ADDR: u64 = 0x11020;
+pub const PRX_ATTR_ADDR: u64 = 0x11040;
+pub const PRX_SCRATCH_ADDR: u64 = 0x11060;
+/// 512-byte `CellSpursAttribute` buffer in the mapped data page.
+pub const PRX_SPURS_ATTR_ADDR: u64 = 0x11400;
+/// Scratch word in the mapped data page (for allocation result pointers).
+pub const PRX_OUT_ADDR: u64 = 0x11f00;
+pub const PRX_PROC_PARAM_VADDR: u64 = 0x11100;
+pub const PRX_PRX_PARAM_VADDR: u64 = 0x11140;
+pub const PRX_LIBSTUB_VADDR: u64 = 0x11180;
+pub const PRX_LIBNAME_VADDR: u64 = 0x111c0;
+pub const PRX_NID_TABLE_VADDR: u64 = 0x111e0;
+pub const PRX_SLOT_TABLE_VADDR: u64 = 0x11200;
+pub const PRX_STUB_BASE: u64 = 0x11220;
+pub const PRX_PRIMARY_PRIO: i32 = 0x123;
+
+/// Build a Cell LV2 process ELF with a synthetic PT_TLS template, a valid
+/// PT_PROC_PARAM header, and a PT_PROC_PRX_PARAM libstub table importing
+/// `nids` from `library`. Each stub is a real 0x20-byte import trampoline
+/// whose slot holds the stub address before loading.
+pub fn prx_process_elf(code: &[u32], library: &str, nids: &[u32]) -> Vec<u8> {
+    assert!(code.len() * 4 <= 0x1000, "code does not fit in the code segment");
+    assert!(nids.len() <= 8, "fixture supports at most 8 imports");
+    assert!(!library.is_empty() && library.len() < 0x20, "library name does not fit");
+    const DATA_LEN: usize = 0x400;
+    const DATA_FILE_OFF: usize = 0x2000;
+    let mut out = vec![0u8; DATA_FILE_OFF + DATA_LEN];
+    // ELF header
+    out[0..4].copy_from_slice(b"\x7fELF");
+    out[4] = 2; // ELFCLASS64
+    out[5] = 2; // ELFDATA2MSB
+    out[6] = 1; // EV_CURRENT
+    out[7] = 102; // ELFOSABI_CELL_LV2
+    out[16..18].copy_from_slice(&2u16.to_be_bytes()); // ET_EXEC
+    out[18..20].copy_from_slice(&21u16.to_be_bytes()); // EM_PPC64
+    out[20..24].copy_from_slice(&1u32.to_be_bytes());
+    out[24..32].copy_from_slice(&0x10000u64.to_be_bytes()); // e_entry
+    out[32..40].copy_from_slice(&64u64.to_be_bytes()); // e_phoff
+    out[52..54].copy_from_slice(&64u16.to_be_bytes());
+    out[54..56].copy_from_slice(&56u16.to_be_bytes());
+    out[56..58].copy_from_slice(&5u16.to_be_bytes()); // e_phnum
+    out[58..60].copy_from_slice(&64u16.to_be_bytes());
+    let mut write_phdr = |idx: usize, p_type: u32, flags: u32, off: u64, vaddr: u64, filesz: u64, memsz: u64, align: u64| {
+        let o = 64 + idx * 56;
+        out[o..o + 4].copy_from_slice(&p_type.to_be_bytes());
+        out[o + 4..o + 8].copy_from_slice(&flags.to_be_bytes());
+        out[o + 8..o + 16].copy_from_slice(&off.to_be_bytes());
+        out[o + 16..o + 24].copy_from_slice(&vaddr.to_be_bytes());
+        out[o + 24..o + 32].copy_from_slice(&vaddr.to_be_bytes());
+        out[o + 32..o + 40].copy_from_slice(&filesz.to_be_bytes());
+        out[o + 40..o + 48].copy_from_slice(&memsz.to_be_bytes());
+        out[o + 48..o + 56].copy_from_slice(&align.to_be_bytes());
+    };
+    // PT_LOAD code at 0x10000, PT_LOAD data at 0x11000
+    write_phdr(0, 1, 5, 0x1000, 0x10000, 0x1000, 0x1000, 0x1000);
+    write_phdr(1, 1, 7, 0x2000, 0x11000, DATA_LEN as u64, 0x1000, 0x1000);
+    // PT_TLS at data offset 0x000
+    write_phdr(2, 7, 4, DATA_FILE_OFF as u64, PRX_TLS_VADDR, 8, 0x18, 8);
+    // PT_PROC_PARAM at data offset 0x100
+    write_phdr(3, 0x6000_0001, 4, (DATA_FILE_OFF + 0x100) as u64, PRX_PROC_PARAM_VADDR, 0x20, 0x20, 4);
+    // PT_PROC_PRX_PARAM at data offset 0x140
+    write_phdr(4, 0x6000_0002, 4, (DATA_FILE_OFF + 0x140) as u64, PRX_PRX_PARAM_VADDR, 0x28, 0x28, 4);
+    for (i, w) in code.iter().enumerate() {
+        out[0x1000 + i * 4..0x1000 + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    let data = &mut out[DATA_FILE_OFF..];
+    // TLS template
+    data[0..8].copy_from_slice(&PRX_TLS_VALUE.to_be_bytes());
+    // sys proc param: size, magic, version, sdk_version, primary_prio,
+    // primary_stacksize, malloc_pagesize, ppc_seg.
+    for (i, v) in [
+        0x20u32, 0x13bc_c5f6, 0x0000_9000, 0x0021_0001, PRX_PRIMARY_PRIO as u32, 0x0004_0000,
+        0x0010_0000, 0,
+    ]
+    .iter()
+    .enumerate()
+    {
+        data[0x100 + i * 4..0x104 + i * 4].copy_from_slice(&v.to_be_bytes());
+    }
+    // sys_proc_prx_param header: size, magic, version, unk, libent start/end,
+    // libstub start/end.
+    for (i, v) in [
+        0x28u32,
+        0x1b43_4cec,
+        0,
+        0,
+        0,
+        0,
+        PRX_LIBSTUB_VADDR as u32,
+        (PRX_LIBSTUB_VADDR + 0x2c) as u32,
+    ]
+    .iter()
+    .enumerate()
+    {
+        data[0x140 + i * 4..0x144 + i * 4].copy_from_slice(&v.to_be_bytes());
+    }
+    // libstub record at data offset 0x180
+    let rec = &mut data[0x180..0x1ac];
+    rec[0] = 0x2c;
+    rec[2..4].copy_from_slice(&1u16.to_be_bytes()); // version
+    rec[4..6].copy_from_slice(&0u16.to_be_bytes()); // attributes
+    rec[6..8].copy_from_slice(&(nids.len() as u16).to_be_bytes());
+    rec[8..10].copy_from_slice(&0u16.to_be_bytes()); // num_vars
+    rec[10..12].copy_from_slice(&0u16.to_be_bytes()); // num_tlsvars
+    rec[16..20].copy_from_slice(&(PRX_LIBNAME_VADDR as u32).to_be_bytes());
+    rec[20..24].copy_from_slice(&(PRX_NID_TABLE_VADDR as u32).to_be_bytes());
+    rec[24..28].copy_from_slice(&(PRX_SLOT_TABLE_VADDR as u32).to_be_bytes());
+    // library name
+    let name_off = (PRX_LIBNAME_VADDR - PRX_DATA_BASE as u64) as usize;
+    data[name_off..name_off + library.len()].copy_from_slice(library.as_bytes());
+    // NID table, slot table and trampolines
+    for (i, nid) in nids.iter().enumerate() {
+        let nid_off = (PRX_NID_TABLE_VADDR - PRX_DATA_BASE as u64) as usize + i * 4;
+        data[nid_off..nid_off + 4].copy_from_slice(&nid.to_be_bytes());
+        let stub = PRX_STUB_BASE as u32 + (i as u32) * 0x20;
+        let slot_off = (PRX_SLOT_TABLE_VADDR - PRX_DATA_BASE as u64) as usize + i * 4;
+        data[slot_off..slot_off + 4].copy_from_slice(&stub.to_be_bytes());
+        let stub_off = (PRX_STUB_BASE - PRX_DATA_BASE as u64) as usize + i * 0x20;
+        let slot_disp = 0x1200u16 + (i as u16) * 4;
+        let words = [
+            li(12, 0),
+            (25 << 26) | (12 << 21) | (12 << 16) | 0x0001, // oris r12,r12,0x0001
+            lwz(12, slot_disp, 12),
+            0xf841_0028, // std r2,0x28(r1)
+            0x800c_0000, // lwz r0,0(r12)
+            0x804c_0004, // lwz r2,4(r12)
+            0x7c09_03a6, // mtctr r0
+            0x4e80_0420, // bctr
+        ];
+        for (j, w) in words.iter().enumerate() {
+            data[stub_off + j * 4..stub_off + j * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+    }
+    out
+}
 
 /// Build an ELF64 big-endian PPC64 `ET_EXEC` image with `code` at 0x10000 and
 /// `data` at 0x11000. The mapping covers 0x10000..0x12100 so guest code can
@@ -130,6 +282,144 @@ pub fn wrap_plain_self(elf: &[u8]) -> Vec<u8> {
     out[0x110..0x114].copy_from_slice(&1u32.to_be_bytes());
     out[0x118..0x120].copy_from_slice(&0u64.to_be_bytes());
     out[data_off..data_off + filesz].copy_from_slice(&elf[p_offset..p_offset + filesz]);
+    out
+}
+
+/// Wrap the ELF's single PT_LOAD segment in a plaintext debug SELF v2 with
+/// the segment stored as a zlib stream (one stored DEFLATE block).
+pub fn wrap_compressed_plain_self(elf: &[u8]) -> Vec<u8> {
+    assert!(elf.len() >= 64 + 56);
+    let p_offset = u64::from_be_bytes(elf[72..80].try_into().unwrap()) as usize;
+    let filesz = u64::from_be_bytes(elf[96..104].try_into().unwrap()) as usize;
+    let phnum = u16::from_be_bytes(elf[56..58].try_into().unwrap()) as usize;
+    assert_eq!(phnum, 1, "test SELF wrapper supports one program header");
+    let stored = zlib_stored_block(&elf[p_offset..p_offset + filesz]);
+    let data_off = 0x200usize;
+    let mut out = vec![0u8; data_off + stored.len()];
+    out[0..4].copy_from_slice(&0x5343_4500u32.to_be_bytes());
+    out[4..8].copy_from_slice(&2u32.to_be_bytes());
+    out[8..10].copy_from_slice(&0x8000u16.to_be_bytes());
+    out[10..12].copy_from_slice(&1u16.to_be_bytes());
+    out[12..16].copy_from_slice(&0x200u32.to_be_bytes());
+    out[16..24].copy_from_slice(&(data_off as u64).to_be_bytes());
+    out[24..32].copy_from_slice(&(stored.len() as u64).to_be_bytes());
+    out[0x20..0x28].copy_from_slice(&3u64.to_be_bytes());
+    out[0x28..0x30].copy_from_slice(&0x70u64.to_be_bytes());
+    out[0x30..0x38].copy_from_slice(&0x80u64.to_be_bytes());
+    out[0x38..0x40].copy_from_slice(&0xc0u64.to_be_bytes());
+    out[0x48..0x50].copy_from_slice(&0x100u64.to_be_bytes());
+    out[0x80..0xc0].copy_from_slice(&elf[0..64]);
+    out[0xc0..0xf8].copy_from_slice(&elf[64..120]);
+    out[0x100..0x108].copy_from_slice(&(data_off as u64).to_be_bytes());
+    out[0x108..0x110].copy_from_slice(&(stored.len() as u64).to_be_bytes());
+    out[0x110..0x114].copy_from_slice(&2u32.to_be_bytes()); // zlib
+    out[0x118..0x120].copy_from_slice(&0u64.to_be_bytes());
+    out[data_off..].copy_from_slice(&stored);
+    out
+}
+
+/// Wrap the ELF's single PT_LOAD segment in an encrypted SELF v2 using the
+/// public APP key revision 0x0001. With `compress`, the segment is stored as
+/// a zlib stream (one stored DEFLATE block). The metadata layout mirrors a
+/// retail SELF: encrypted 64-byte metadata-info block at 0x1a0, AES-128-CTR
+/// metadata headers from 0x1e0 to the 0x1000-byte header end, and one
+/// encrypted program section at SELF offset `0x1000 + p_offset`.
+pub fn wrap_encrypted_self(elf: &[u8], compress: bool) -> Vec<u8> {
+    assert!(elf.len() >= 64 + 56);
+    let p_offset = u64::from_be_bytes(elf[72..80].try_into().unwrap()) as usize;
+    let filesz = u64::from_be_bytes(elf[96..104].try_into().unwrap()) as usize;
+    let phnum = u16::from_be_bytes(elf[56..58].try_into().unwrap()) as usize;
+    assert_eq!(phnum, 1, "encrypted test SELF supports one program header");
+
+    let original = &elf[p_offset..p_offset + filesz];
+    let stored = if compress {
+        zlib_stored_block(original)
+    } else {
+        original.to_vec()
+    };
+    let header_len = 0x1000usize;
+    let meta_offset_field = 0x180usize;
+    let info_off = 0x20 + meta_offset_field; // 0x1a0
+    let headers_off = info_off + 0x40; // 0x1e0
+    let data_off = header_len + p_offset;
+    let total = data_off + stored.len();
+    let mut out = vec![0u8; total];
+
+    // SCE header
+    out[0..4].copy_from_slice(&0x5343_4500u32.to_be_bytes());
+    out[4..8].copy_from_slice(&2u32.to_be_bytes());
+    out[8..10].copy_from_slice(&1u16.to_be_bytes()); // APP key revision 0x0001
+    out[10..12].copy_from_slice(&1u16.to_be_bytes()); // SELF
+    out[12..16].copy_from_slice(&(meta_offset_field as u32).to_be_bytes());
+    out[16..24].copy_from_slice(&(header_len as u64).to_be_bytes());
+    out[24..32].copy_from_slice(&((total - header_len) as u64).to_be_bytes());
+    // Extended header (absolute offsets)
+    out[0x20..0x28].copy_from_slice(&3u64.to_be_bytes());
+    out[0x28..0x30].copy_from_slice(&0x70u64.to_be_bytes()); // app_info
+    out[0x30..0x38].copy_from_slice(&0x90u64.to_be_bytes()); // elf
+    out[0x38..0x40].copy_from_slice(&0xd0u64.to_be_bytes()); // phdr
+    out[0x48..0x50].copy_from_slice(&0x110u64.to_be_bytes()); // segment_info
+    // App info at 0x70: APP (4), key revision 0x0001
+    out[0x70..0x78].copy_from_slice(&0x1010_0000_0100_0003u64.to_be_bytes());
+    out[0x78..0x7c].copy_from_slice(&0x0100_0002u32.to_be_bytes());
+    out[0x7c..0x80].copy_from_slice(&4u32.to_be_bytes());
+    out[0x80..0x88].copy_from_slice(&0x0001_0000_0000_0000u64.to_be_bytes());
+    // Embedded ELF header at 0x90 and program header at 0xd0
+    out[0x90..0xd0].copy_from_slice(&elf[0..64]);
+    out[0xd0..0x108].copy_from_slice(&elf[64..120]);
+    // Segment info: SELF offset, stored size, compression, unknown, encrypted
+    out[0x110..0x118].copy_from_slice(&(data_off as u64).to_be_bytes());
+    out[0x118..0x120].copy_from_slice(&(stored.len() as u64).to_be_bytes());
+    out[0x120..0x124].copy_from_slice(&(if compress { 2u32 } else { 1u32 }).to_be_bytes());
+    out[0x128..0x130].copy_from_slice(&1u64.to_be_bytes());
+
+    // Metadata info (AES-256-CBC with the public APP ERK/RIV)
+    let meta_key: [u8; 16] = std::array::from_fn(|i| 0x10 + i as u8);
+    let meta_iv: [u8; 16] = std::array::from_fn(|i| 0x30 + i as u8);
+    let section_key: [u8; 16] = std::array::from_fn(|i| 0x40 + i as u8);
+    let section_iv: [u8; 16] = std::array::from_fn(|i| 0x50 + i as u8);
+    let mut info = vec![0u8; 0x40];
+    info[0..16].copy_from_slice(&meta_key);
+    info[32..48].copy_from_slice(&meta_iv);
+    Aes256::new(&APP_KEY_REVISION_1_ERK).encrypt_cbc(&APP_KEY_REVISION_1_RIV, &mut info);
+    out[info_off..info_off + 0x40].copy_from_slice(&info);
+
+    // Metadata header + one section + key/IV table, AES-128-CTR encrypted
+    let mut headers = vec![0u8; header_len - headers_off];
+    headers[8..12].copy_from_slice(&1u32.to_be_bytes()); // unknown1
+    headers[12..16].copy_from_slice(&1u32.to_be_bytes()); // section_count
+    headers[16..20].copy_from_slice(&2u32.to_be_bytes()); // key_count
+    let s = 0x20;
+    headers[s..s + 8].copy_from_slice(&(data_off as u64).to_be_bytes());
+    headers[s + 8..s + 16].copy_from_slice(&(stored.len() as u64).to_be_bytes());
+    headers[s + 16..s + 20].copy_from_slice(&2u32.to_be_bytes()); // program section
+    headers[s + 32..s + 36].copy_from_slice(&3u32.to_be_bytes()); // encrypted
+    headers[s + 36..s + 40].copy_from_slice(&0u32.to_be_bytes()); // key_idx
+    headers[s + 40..s + 44].copy_from_slice(&1u32.to_be_bytes()); // iv_idx
+    headers[s + 44..s + 48].copy_from_slice(&(if compress { 2u32 } else { 1u32 }).to_be_bytes());
+    let k = 0x20 + 0x30;
+    headers[k..k + 16].copy_from_slice(&section_key);
+    headers[k + 16..k + 32].copy_from_slice(&section_iv);
+    Aes128::new(&meta_key).ctr_apply(&meta_iv, &mut headers);
+    out[headers_off..header_len].copy_from_slice(&headers);
+
+    // Encrypted segment payload
+    let mut encrypted = stored;
+    Aes128::new(&section_key).ctr_apply(&section_iv, &mut encrypted);
+    out[data_off..data_off + encrypted.len()].copy_from_slice(&encrypted);
+    out
+}
+
+fn zlib_stored_block(data: &[u8]) -> Vec<u8> {
+    assert!(data.len() <= 0xffff, "test zlib helper supports one stored block");
+    let len = data.len() as u16;
+    let mut out = Vec::with_capacity(2 + 5 + data.len() + 4);
+    out.extend_from_slice(&[0x78, 0x01]);
+    out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(data);
+    out.extend_from_slice(&adler32(data).to_be_bytes());
     out
 }
 

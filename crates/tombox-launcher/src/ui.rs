@@ -36,7 +36,7 @@ impl LauncherApp {
             status: "Ready".to_string(),
         };
         app.log_line(format!(
-            "{APP_NAME} {APP_VERSION}: plain ELF/plaintext SELF execution through the PPE interpreter (LV2 subset) and RSX shader translation to GLSL are enabled; launch reports the real preflight result. SPU, PRX/NID libraries and RSX GPU drawing are not implemented."
+            "{APP_NAME} {APP_VERSION}: ELF/SELF execution through the PPE and SPU interpreter subsets, cooperative PPU threads (LV2 subset), with encrypted SELF segments decrypted using the built-in APP loader key and RSX shader translation to GLSL enabled; launch reports the real preflight result. Most PRX/NID libraries and RSX GPU drawing are not implemented."
         ));
         if app.config.iso_dir.is_some() {
             app.apply_folder(false);
@@ -275,7 +275,7 @@ impl eframe::App for LauncherApp {
                     }
                 }
                 ui.label(
-                    "Retail PS3 images store game data in encrypted sectors. With the disc key, PlayBox decrypts the image while reading (it opens RAGE packages and the SELF header; SELF segment decryption is not implemented). The key is saved only in the local settings file.",
+                    "Retail PS3 images store game data in encrypted sectors. With the disc key, PlayBox decrypts the image while reading (it opens RAGE packages, decrypts the SELF metadata and encrypted SELF segments with the built-in APP loader key, and inflates compressed segments). The key is saved only in the local settings file.",
                 );
             });
 

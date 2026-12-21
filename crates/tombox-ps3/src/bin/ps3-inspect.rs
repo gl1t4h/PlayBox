@@ -6,7 +6,8 @@
 
 use std::process::ExitCode;
 use tombox_ps3::{
-    entropy, DiscImage, DiscKey, ElfFile, ParamSfo, RpfArchive, RpfEntryKind, SelfFile, SfoValue,
+    entropy, AppInfo, DiscImage, DiscKey, ElfFile, ParamSfo, RpfArchive, RpfEntryKind, SelfFile,
+    SfoValue,
 };
 
 fn print_help() {
@@ -310,11 +311,16 @@ fn main() -> ExitCode {
 
     if eboot_flag {
         let p = "PS3_GAME/USRDIR/EBOOT.BIN";
-        match disc.read_prefix(p, 1 << 20) {
-            Ok((prefix, size)) => {
+        let max_eboot = 64 * 1024 * 1024usize;
+        match disc.read_prefix(p, max_eboot + 1) {
+            Ok((bytes, size)) if bytes.len() > max_eboot => {
+                println!("EBOOT.BIN: {size} bytes (exceeds the {max_eboot}-byte inspection limit)");
+                return ExitCode::FAILURE;
+            }
+            Ok((bytes, size)) => {
                 println!("EBOOT.BIN: {size} bytes");
-                if prefix.starts_with(b"SCE\0") {
-                    match SelfFile::parse(&prefix) {
+                if bytes.starts_with(b"SCE\0") {
+                    match SelfFile::parse(&bytes) {
                         Ok(s) => {
                             println!(
                                 "  SELF: version {}, key revision {:#06x}, header type {}, metadata offset {:#x}, header {} bytes, data {} bytes",
@@ -325,6 +331,16 @@ fn main() -> ExitCode {
                                 s.sce.header_len,
                                 s.sce.data_len
                             );
+                            if let Some(app) = &s.app_info {
+                                println!(
+                                    "  app info: self type {} ({}), auth id {:#x}, vendor id {:#x}, version {:#x}",
+                                    app.self_type,
+                                    AppInfo::type_name(app.self_type),
+                                    app.auth_id,
+                                    app.vendor_id,
+                                    app.version
+                                );
+                            }
                             println!(
                                 "  extended header: version {}, ELF offset {:#x}, PHDR offset {:#x}, SHDR offset {:#x}, segment info offset {:#x}",
                                 s.header.header_type,
@@ -371,24 +387,54 @@ fn main() -> ExitCode {
                             for n in &s.notes {
                                 println!("  note: {n}");
                             }
-                            println!(
-                                "  payload: {}",
-                                if s.payload_is_plaintext() {
-                                    "plaintext"
-                                } else if s.is_encrypted() {
-                                    "encrypted (not decrypted)"
-                                } else {
-                                    "compressed (not decompressed)"
+                            match s.load_payload(&bytes) {
+                                Ok(payload) => {
+                                    if let Some(meta) = &payload.metadata {
+                                        println!(
+                                            "  metadata: decrypted, {} section(s), {} key(s)",
+                                            meta.sections.len(),
+                                            meta.keys.len()
+                                        );
+                                        for (i, sec) in meta.sections.iter().enumerate() {
+                                            println!(
+                                                "    section {i}: type {}, program {}, offset {:#x}, size {:#x}, encryption {} ({}), compression {} ({})",
+                                                sec.section_type,
+                                                sec.program_idx,
+                                                sec.data_offset,
+                                                sec.data_size,
+                                                sec.encrypted,
+                                                sec.encryption_name(),
+                                                sec.compressed,
+                                                sec.compression_name()
+                                            );
+                                        }
+                                        println!(
+                                            "  payload: decrypted ({} encrypted segment(s) decrypted, {} zlib-compressed segment(s) inflated)",
+                                            payload.encrypted_segments_decrypted,
+                                            payload.compressed_segments_inflated
+                                        );
+                                    } else if payload.compressed_segments_inflated > 0 {
+                                        println!(
+                                            "  payload: plaintext ({} zlib-compressed segment(s) inflated)",
+                                            payload.compressed_segments_inflated
+                                        );
+                                    } else {
+                                        println!("  payload: plaintext");
+                                    }
                                 }
-                            );
+                                Err(e) => {
+                                    println!("  payload decryption failed: {e}");
+                                    return ExitCode::FAILURE;
+                                }
+                            }
                         }
                         Err(e) => {
                             println!("  SELF parse error: {e}");
                             return ExitCode::FAILURE;
                         }
                     }
-                } else if prefix.starts_with(b"\x7fELF") {
-                    match ElfFile::parse(&prefix) {
+                } else if bytes.starts_with(b"\x7fELF") {
+                    match ElfFile::parse(&bytes) {
                         Ok(elf) => {
                             println!(
                                 "  ELF64 {} big-endian PowerPC64, entry {:#x}, {} program headers, {} section headers",
@@ -424,10 +470,10 @@ fn main() -> ExitCode {
                         }
                     }
                 } else {
-                    let ent = entropy(&prefix);
+                    let ent = entropy(&bytes);
                     println!(
                         "  not a PS3 SELF or ELF: first bytes [{}], entropy {:.4} bits/byte",
-                        prefix
+                        bytes
                             .iter()
                             .take(16)
                             .map(|b| format!("{b:02x}"))

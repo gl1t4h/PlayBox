@@ -11,7 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use tombox_ps3::boot::{preflight_with_key, StepStatus};
 use tombox_ps3::exec::DEFAULT_MAX_STEPS;
-use tombox_ps3::{run_disc, shaders, DiscKey, RunStop};
+use tombox_ps3::{run_disc_with_key, shaders, DiscKey, RunStop};
 
 pub const APP_NAME: &str = "PlayBox Launcher";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -188,8 +188,9 @@ pub enum LaunchOutcome {
 /// boot preflight, then execute `EBOOT.BIN` on the PS3 execution layer.
 ///
 /// `disc_key` is an optional key spec (32 hex digits or a path to a `.dkey` /
-/// 16-byte key file). With a key, the preflight reads encrypted disc sectors
-/// decrypted (and can open RAGE packages with an encrypted table of contents).
+/// 16-byte key file). With a key, the preflight and execution read encrypted
+/// disc sectors decrypted, and execution decrypts encrypted SELF segments
+/// with the built-in APP loader key.
 /// The program runs until it exits through an LV2 syscall or reaches
 /// [`DEFAULT_MAX_STEPS`] instructions. Load and execution errors are reported
 /// as [`LaunchOutcome::ExecutionFailed`] with the real error text.
@@ -245,7 +246,7 @@ pub fn launch_game(
         return LaunchOutcome::PreflightBlocked(report.failures.len());
     }
     log.push("Boot preflight passed; starting game execution.".to_string());
-    match run_disc(iso, DEFAULT_MAX_STEPS) {
+    match run_disc_with_key(iso, key.as_ref(), DEFAULT_MAX_STEPS) {
         Ok(run) => {
             log.push(format!("Executable: {}", run.executable));
             let tty = run.tty_output.trim_end_matches(['\r', '\n']);

@@ -3,6 +3,11 @@
 //! * AES-128 (FIPS-197) with CBC mode for PS3 Blu-ray disc sectors:
 //!   each encrypted 2048-byte sector is decrypted independently with the
 //!   16-byte per-disc key and IV = 12 zero bytes || big-endian sector number.
+//! * AES-128-CTR for encrypted PS3 SELF metadata and segment payloads:
+//!   the 128-bit counter starts at the IV and increments big-endian after
+//!   every block (as in libtomcrypt `aes_crypt_ctr`).
+//! * AES-256-CBC for the 64-byte SELF metadata-info block (encrypted with
+//!   the loader's 32-byte ERK and 16-byte RIV).
 //! * AES-256 (FIPS-197) with the GTA IV RAGE block cipher for encrypted RPF
 //!   tables of contents: every 16-byte block is decrypted 16 times in a row
 //!   with AES-256-ECB (single block, no IV, no chaining); a final partial
@@ -209,7 +214,36 @@ fn inv_mix_columns(s: &mut Block) {
     }
 }
 
-/// AES-128 block cipher and CBC mode.
+fn cbc_encrypt(aes: &Aes, iv: &Block, data: &mut [u8]) {
+    assert!(data.len() % 16 == 0, "CBC data must be a multiple of 16 bytes");
+    let mut prev = *iv;
+    for chunk in data.chunks_exact_mut(16) {
+        let mut b: Block = chunk.try_into().unwrap();
+        for i in 0..16 {
+            b[i] ^= prev[i];
+        }
+        aes.encrypt_block(&mut b);
+        chunk.copy_from_slice(&b);
+        prev = b;
+    }
+}
+
+fn cbc_decrypt(aes: &Aes, iv: &Block, data: &mut [u8]) {
+    assert!(data.len() % 16 == 0, "CBC data must be a multiple of 16 bytes");
+    let mut prev = *iv;
+    for chunk in data.chunks_exact_mut(16) {
+        let cipher: Block = chunk.try_into().unwrap();
+        let mut b = cipher;
+        aes.decrypt_block(&mut b);
+        for i in 0..16 {
+            b[i] ^= prev[i];
+        }
+        chunk.copy_from_slice(&b);
+        prev = cipher;
+    }
+}
+
+/// AES-128 block cipher, CBC mode and CTR mode.
 #[derive(Clone)]
 pub struct Aes128(Aes);
 
@@ -228,37 +262,36 @@ impl Aes128 {
 
     /// CBC encryption in place; `data.len()` must be a multiple of 16.
     pub fn encrypt_cbc(&self, iv: &Block, data: &mut [u8]) {
-        assert!(data.len() % 16 == 0, "CBC data must be a multiple of 16 bytes");
-        let mut prev = *iv;
-        for chunk in data.chunks_exact_mut(16) {
-            let mut b: Block = chunk.try_into().unwrap();
-            for i in 0..16 {
-                b[i] ^= prev[i];
-            }
-            self.0.encrypt_block(&mut b);
-            chunk.copy_from_slice(&b);
-            prev = b;
-        }
+        cbc_encrypt(&self.0, iv, data);
     }
 
     /// CBC decryption in place; `data.len()` must be a multiple of 16.
     pub fn decrypt_cbc(&self, iv: &Block, data: &mut [u8]) {
-        assert!(data.len() % 16 == 0, "CBC data must be a multiple of 16 bytes");
-        let mut prev = *iv;
-        for chunk in data.chunks_exact_mut(16) {
-            let cipher: Block = chunk.try_into().unwrap();
-            let mut b = cipher;
-            self.0.decrypt_block(&mut b);
-            for i in 0..16 {
-                b[i] ^= prev[i];
+        cbc_decrypt(&self.0, iv, data);
+    }
+
+    /// AES-128-CTR in place: XOR `data` with the AES encryption of the
+    /// counter block, starting at `iv` and incrementing the 128-bit counter
+    /// big-endian after each block. A trailing partial block is handled.
+    pub fn ctr_apply(&self, iv: &Block, data: &mut [u8]) {
+        let mut counter = *iv;
+        for chunk in data.chunks_mut(16) {
+            let mut keystream = counter;
+            self.0.encrypt_block(&mut keystream);
+            for (byte, key_byte) in chunk.iter_mut().zip(keystream.iter()) {
+                *byte ^= *key_byte;
             }
-            chunk.copy_from_slice(&b);
-            prev = cipher;
+            for i in (0..16).rev() {
+                counter[i] = counter[i].wrapping_add(1);
+                if counter[i] != 0 {
+                    break;
+                }
+            }
         }
     }
 }
 
-/// AES-256 block cipher (used by the GTA IV RAGE block cipher).
+/// AES-256 block cipher, CBC mode and the GTA IV RAGE block cipher.
 pub struct Aes256(Aes);
 
 impl Aes256 {
@@ -272,6 +305,16 @@ impl Aes256 {
 
     pub fn decrypt_block(&self, block: &mut Block) {
         self.0.decrypt_block(block);
+    }
+
+    /// CBC encryption in place; `data.len()` must be a multiple of 16.
+    pub fn encrypt_cbc(&self, iv: &Block, data: &mut [u8]) {
+        cbc_encrypt(&self.0, iv, data);
+    }
+
+    /// CBC decryption in place; `data.len()` must be a multiple of 16.
+    pub fn decrypt_cbc(&self, iv: &Block, data: &mut [u8]) {
+        cbc_decrypt(&self.0, iv, data);
     }
 }
 
@@ -361,6 +404,62 @@ mod tests {
              73bed6b8e3c1743b7116e69e22229516",
         );
         let aes = Aes128::new(&key);
+        let mut data = plain.clone();
+        aes.encrypt_cbc(&iv, &mut data);
+        assert_eq!(data, cipher);
+        aes.decrypt_cbc(&iv, &mut data);
+        assert_eq!(data, plain);
+    }
+
+    #[test]
+    fn aes128_ctr_matches_nist_sp_800_38a_and_handles_a_tail() {
+        // F.5.1 CTR-AES128.Encrypt.
+        let key: [u8; 16] = hex("2b7e151628aed2a6abf7158809cf4f3c").try_into().unwrap();
+        let iv = block("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
+        let plain = hex(
+            "6bc1bee22e409f96e93d7e117393172a\
+             ae2d8a571e03ac9c9eb76fac45af8e51\
+             30c81c46a35ce411e5fbc1191a0a52ef\
+             f69f2445df4f9b17ad2b417be66c3710",
+        );
+        let cipher = hex(
+            "874d6191b620e3261bef6864990db6ce\
+             9806f66b7970fdff8617187bb9fffdff\
+             5ae4df3edbd5d35e5b4f09020db03eab\
+             1e031dda2fbe03d1792170a0f3009cee",
+        );
+        let aes = Aes128::new(&key);
+        let mut data = plain.clone();
+        aes.ctr_apply(&iv, &mut data);
+        assert_eq!(data, cipher);
+        aes.ctr_apply(&iv, &mut data);
+        assert_eq!(data, plain);
+
+        // A trailing partial block is XORed for its length only.
+        let mut tail = plain[..19].to_vec();
+        aes.ctr_apply(&iv, &mut tail);
+        assert_eq!(&tail[..], &cipher[..19]);
+    }
+
+    #[test]
+    fn aes256_cbc_matches_nist_sp_800_38a() {
+        // F.2.5 CBC-AES256.Encrypt (first two blocks).
+        let key: [u8; 32] = hex(
+            "603deb1015ca71be2b73aef0857d7781\
+             1f352c073b6108d72d9810a30914dff4",
+        )
+        .try_into()
+        .unwrap();
+        let iv = block("000102030405060708090a0b0c0d0e0f");
+        let plain = hex(
+            "6bc1bee22e409f96e93d7e117393172a\
+             ae2d8a571e03ac9c9eb76fac45af8e51",
+        );
+        let cipher = hex(
+            "f58c4c04d6e5f1ba779eabfb5f7bfbd6\
+             9cfc4e967edb808d679f777bc6702c7d",
+        );
+        let aes = Aes256::new(&key);
         let mut data = plain.clone();
         aes.encrypt_cbc(&iv, &mut data);
         assert_eq!(data, cipher);

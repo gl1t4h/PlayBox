@@ -9,8 +9,10 @@
 
 use crate::disc::{DiscImage, DiscKey, DiscRegions, SECTOR};
 use crate::elf::{ElfFile, ET_DYN};
+use crate::exec::MAX_EXECUTABLE_BYTES;
+use crate::ppc::Ppc64;
 use crate::rpf::{RpfArchive, RpfEntryKind};
-use crate::self_file::SelfFile;
+use crate::self_file::{AppInfo, SelfFile};
 use crate::sfo::ParamSfo;
 use crate::{entropy, Error};
 use std::path::Path;
@@ -400,10 +402,18 @@ pub fn preflight_with_key(path: &Path, key: Option<&DiscKey>) -> BootReport {
             StepStatus::Failed,
             "PS3_GAME/USRDIR/EBOOT.BIN is a directory",
         ),
-        Ok(_) => match disc.read_prefix(eboot_path, 1 << 20) {
-            Ok((prefix, size)) => {
-                if prefix.len() >= 4 && &prefix[0..4] == b"\x7fELF" {
-                    match ElfFile::parse(&prefix) {
+        Ok(_) => match disc.read_prefix(eboot_path, MAX_EXECUTABLE_BYTES + 1) {
+            Ok((bytes, size)) => {
+                if bytes.len() > MAX_EXECUTABLE_BYTES {
+                    report.push(
+                        "EBOOT.BIN",
+                        StepStatus::Failed,
+                        format!(
+                            "{eboot_path} is {size} bytes; the loader limit is {MAX_EXECUTABLE_BYTES} bytes"
+                        ),
+                    );
+                } else if bytes.len() >= 4 && &bytes[0..4] == b"\x7fELF" {
+                    match ElfFile::parse(&bytes) {
                         Ok(elf) => {
                             executable_et_dyn = elf.header.e_type == ET_DYN;
                             report.push(
@@ -426,8 +436,8 @@ pub fn preflight_with_key(path: &Path, key: Option<&DiscKey>) -> BootReport {
                             format!("ELF parse error: {e}"),
                         ),
                     }
-                } else if prefix.len() >= 4 && &prefix[0..4] == b"SCE\0" {
-                    match SelfFile::parse(&prefix) {
+                } else if bytes.len() >= 4 && &bytes[0..4] == b"SCE\0" {
+                    match SelfFile::parse(&bytes) {
                         Ok(s) => {
                             let eh = s.elf.as_ref().unwrap();
                             let seg_summary = if s.segments.is_empty() {
@@ -442,34 +452,74 @@ pub fn preflight_with_key(path: &Path, key: Option<&DiscKey>) -> BootReport {
                                     comp
                                 )
                             };
+                            let app = match &s.app_info {
+                                Some(a) if a.self_type != 0 => format!(
+                                    ", type {} ({})",
+                                    AppInfo::type_name(a.self_type),
+                                    a.self_type
+                                ),
+                                _ => String::new(),
+                            };
                             let detail = format!(
-                                "SELF v{}, key revision {:#06x}, ELF64 {} big-endian PowerPC64 (entry {:#x}), {}",
+                                "SELF v{}, key revision {:#06x}{}, ELF64 {} big-endian PowerPC64 (entry {:#x}, {} program headers, {} sections), {}",
                                 s.sce.version,
                                 s.sce.key_revision,
+                                app,
                                 eh.type_name(),
                                 eh.e_entry,
+                                s.phdrs.len(),
+                                s.shdrs.len(),
                                 seg_summary
                             );
-                            if s.is_encrypted() {
-                                report.push(
+                            match s.load_payload(&bytes) {
+                                Ok(payload) => {
+                                    let crypto_note = match &payload.metadata {
+                                        Some(meta) => format!(
+                                            "SELF metadata decrypted ({} section(s), {} key(s)); {} encrypted segment(s) decrypted with the built-in APP key revision 0x0001; {} zlib-compressed segment(s) inflated",
+                                            meta.sections.len(),
+                                            meta.keys.len(),
+                                            payload.encrypted_segments_decrypted,
+                                            payload.compressed_segments_inflated
+                                        ),
+                                        None => format!(
+                                            "payload is plaintext; {} zlib-compressed segment(s) inflated",
+                                            payload.compressed_segments_inflated
+                                        ),
+                                    };
+                                    if eh.e_type == ET_DYN {
+                                        executable_et_dyn = true;
+                                        executable_parsed = true;
+                                        report.push(
+                                            "EBOOT.BIN",
+                                            StepStatus::Ok,
+                                            format!("{detail}; {crypto_note}; ET_DYN/PRX payload decrypted but not loaded"),
+                                        );
+                                    } else {
+                                        match Ppc64::load_self_payload(&s, &payload) {
+                                            Ok(cpu) => {
+                                                report.push(
+                                                    "EBOOT.BIN",
+                                                    StepStatus::Ok,
+                                                    format!(
+                                                        "{detail}; {crypto_note}; ELF payload loaded ({:#x} bytes mapped)",
+                                                        cpu.memory.mapped_bytes()
+                                                    ),
+                                                );
+                                                executable_parsed = true;
+                                            }
+                                            Err(e) => report.push(
+                                                "EBOOT.BIN",
+                                                StepStatus::Failed,
+                                                format!("{detail}; payload decrypted but ELF load failed: {e}"),
+                                            ),
+                                        }
+                                    }
+                                }
+                                Err(e) => report.push(
                                     "EBOOT.BIN",
                                     StepStatus::Failed,
-                                    format!("{detail}; payload is encrypted (SELF segment decryption is not implemented)"),
-                                );
-                            } else if s.is_compressed() {
-                                report.push(
-                                    "EBOOT.BIN",
-                                    StepStatus::Failed,
-                                    format!("{detail}; payload is zlib-compressed (decompression is not implemented yet)"),
-                                );
-                            } else {
-                                executable_et_dyn = eh.e_type == ET_DYN;
-                                report.push(
-                                    "EBOOT.BIN",
-                                    StepStatus::Ok,
-                                    format!("{detail}; payload is plaintext"),
-                                );
-                                executable_parsed = true;
+                                    format!("{detail}; SELF payload decryption failed: {e}"),
+                                ),
                             }
                         }
                         Err(e) => report.push(
@@ -479,7 +529,7 @@ pub fn preflight_with_key(path: &Path, key: Option<&DiscKey>) -> BootReport {
                         ),
                     }
                 } else {
-                    let ent = entropy(&prefix);
+                    let ent = entropy(&bytes);
                     let sector = file_first_sector(&mut disc, eboot_path);
                     let note = match sector.and_then(|s| encrypted_file_note(regions.as_ref(), s, key_used)) {
                         Some(n) => format!("; {n}"),
@@ -491,7 +541,7 @@ pub fn preflight_with_key(path: &Path, key: Option<&DiscKey>) -> BootReport {
                         format!(
                             "not a PS3 SELF or ELF executable: {} bytes, first bytes [{}], entropy {:.4} bits/byte{}",
                             size,
-                            hex_prefix(&prefix, 16),
+                            hex_prefix(&bytes, 16),
                             ent,
                             note
                         ),
@@ -515,7 +565,7 @@ pub fn preflight_with_key(path: &Path, key: Option<&DiscKey>) -> BootReport {
             report.push(
                 "execution backend",
                 StepStatus::Ok,
-                "plain ET_EXEC executable: the Cell PPE interpreter (ppc.rs), LV2 syscall subset (lv2.rs) and ELF/plaintext-SELF loader (exec.rs) are implemented. Not implemented: SPU emulation, PRX/NID libraries and RSX GPU rendering; shaders can be translated to GLSL offline (shaders.rs) but nothing draws them yet",
+                "ET_EXEC executable: the Cell PPE interpreter (ppc.rs, with integer/FP, word atomics, an AltiVec/VMX vector subset, time base, FP estimates and FP convert/round instructions), cooperative round-robin PPU threads (sysPrxForUser sys_ppu_thread_create/exit, per-thread stack/TLS, blocking semaphore waits and lwmutex waits), the SPU interpreter subset (spu.rs, 96 integer SPU mnemonics, 256 KiB local store, MFC channels and SPURS syscalls; one SPURS task runs at a time), LV2 syscall subset (lv2.rs, including semaphores, sys_spu_initialize, time base and system time) and ELF/SELF loader (exec.rs: plain ELF, plaintext SELF and encrypted SELF segments with the built-in APP key revision 0x0001) are implemented; PS3 ET_EXEC import tables (PT_PROC_PRX_PARAM/libstub), process-entry registers, TLS via sys_initialize_tls and a PRX import HLE subset are implemented (sysPrxForUser lwmutex/time/thread-id/thread-create/thread-exit/atexit handlers, sys_fs cellFsStat, cellFsOpen, cellFsLseek and cellFsRead (minimal VFS: root and mounted device roots, 52-byte CellFsStat; paths below device roots return CELL_ENOENT when no backing file exists; an attached disc image backs /dev_bdvd file stat/open/read and cellFsOpen returns read-only descriptors from 3 with per-descriptor path, size and offset; flags other than CELL_FS_O_RDONLY or non-null arg/size fail loudly; cellFsLseek supports SEEK_SET/SEEK_CUR/SEEK_END and writes the new u64 position, with EFAULT/EBADF/EINVAL errors; cellFsRead reads at the descriptor offset from the attached disc, advances the offset by the bytes read, stops at EOF, validates nread/buf/fd with EFAULT/EBADF errors (invalid nread is left untouched; null buf, bad fd and bad buffer range zero nread) and leaves the offset unchanged), sys_net_initialize_network_ex, cellNetCtlInit/Term/GetState, cellSysmodule load/unload/is-loaded, cellSysutilRegisterCallback (4 callback slots; slot >= 4 returns CELL_SYSUTIL_ERROR_VALUE 0x8002b102; callbacks are stored, not invoked), cellSysutil cellVideoOutGetState (videoOut=0 primary, deviceIndex=0: writes a modeled 16-byte big-endian CellVideoOutState to the guest pointer: enabled=0, RGB colorSpace=1, 6 reserved bytes zero, default resolutionId=2 (720), scanMode=1 (progressive), conversion=0, default aspect=2 (16:9), 2 reserved bytes zero, refreshRates=1 (59.94 Hz); reports the resolutionId and resolved aspect recorded by a successful cellVideoOutConfigure for primary device 0 (default 720p 16:9 before configure); returns 0; null state returns ILLEGAL_PARAMETER 0x8002b222 before other checks; primary deviceIndex >= 1 or secondary returns DEVICE_NOT_FOUND 0x8002b224; videoOut other than 0/1 returns UNSUPPORTED_VIDEO_OUT 0x8002b225; unmapped 16-byte output fails loudly; high 32 bits ignored; no video backend), cellSysutil cellVideoOutGetResolution (resolutionId and 4-byte CellVideoOutResolution pointer in the low 32 bits of r3/r4, high 32 bits ignored: null pointer returns ILLEGAL_PARAMETER 0x8002b222; known RPCS3 _IntGetResolutionInfo IDs write big-endian u16 width/height and return 0 (720=2 -> 1280x720, 1080=1 -> 1920x1080, 480=4 -> 720x480, 576=5 -> 720x576, 1600x1080=0x0a, 1440x1080=0x0b, 1280x1080=0x0c, 960x1080=0x0d, raw 0x64/0x82/0x83/0x92/0xa1, 3D/dualview 0x81/0x88-0x8b/0x91/0x98-0x9b); unknown IDs return ILLEGAL_PARAMETER 0x8002b222 without writing; unmapped 4-byte output for a known ID fails loudly; no video backend), cellSysutil cellVideoOutGetResolutionAvailability (u32 videoOut/resolutionId/aspect/option in the low 32 bits of r3-r6, high 32 bits and r7 ignored: valid videoOut returns a boolean result in r3 (0 or 1), not an error; primary output=0 returns 1 only for resolutionId=720 (2) with aspect AUTO (0) or the modeled 16:9 (2), and returns 0 for all other resolution IDs/aspects; secondary output=1 returns 0; other videoOut returns UNSUPPORTED_VIDEO_OUT 0x8002b225; option ignored; stereo disabled so 3D/dualview modes stay 0; no guest memory access; no video backend), cellSysutil cellVideoOutConfigure (u32 videoOut, a 16-byte CellVideoOutConfiguration pointer, option and waitForEvent in the low 32 bits of r3-r6, high bits ignored: a null config returns ILLEGAL_PARAMETER 0x8002b222 first, zero pitch returns PARAMETER_OUT_OF_RANGE 0x8002b223, resolutionId 0x92 or 0xa1 returns ILLEGAL_CONFIGURATION 0x8002b221, and an unknown resolutionId or any resolutionId >= 0x81 with stereo disabled returns UNSUPPORTED_DISPLAY_MODE 0x8002b226; success records resolutionId/format/pitch and the resolved aspect (4:3 stays 4:3, AUTO or unknown becomes modeled 16:9), sets requested_vsync=true and returns 0, and updates the modeled resolutionId/aspect reported by cellVideoOutGetState for primary device 0 (default 720p 16:9 before a successful configure); videoOut, option, waitForEvent, format and aspect are not validated and option is never dereferenced; an unmapped 16-byte config fails loudly; no video backend), cellGcmSys cellGcmInit2_xB70B4AD3 (minimal RSX local-memory init for is_main_memory=0: maps 4096 + max(cmdSize, 32768) bytes at 0xC0000000, writes CellGcmContextData {begin=0xC0001000, end=0xC0007FFC, current=begin, callback=0} at synthetic 0x6E000000, big-endian CellGcmControl {put=0x1000, get=0x1000, ref=0xFFFFFFFF} at synthetic 0x6E000040 and a zeroed synthetic label page at 0x6E001000, and stores the context pointer at *context, records CellGcmConfig with 650/500 MHz frequencies; is_main_memory nonzero and unmapped context pointers fail loudly, null/misaligned context pointers return INVALID_VALUE/INVALID_ALIGNMENT; no RSX device context, FIFO consumer, overflow callback or full local-memory mapping), cellGcmMapEaIoAddress (validates nonzero size and 1 MiB-aligned ea/io/size and that the 208 MiB EA range at 0x40000000 is mapped, else returns CELL_EINVAL; records 1 MiB EA/IO page entries in 0xC00/0x200 offset tables and returns 0; overlapping/duplicate remap fails loudly before changing state), cellGcmGetConfiguration (void getter: after init writes the 24-byte big-endian CellGcmConfig to the guest pointer and leaves r3 unchanged; no-op before init even for null/unmapped pointers; null, non-4-byte-aligned or unmapped 24-byte output ranges fail loudly), cellGcmGetControlRegister (no arguments; returns 0 before init, and after init returns the synthetic control-register address 0x6E000040 in r3 where big-endian CellGcmControl put/get/ref are initialized to 0x1000/0x1000/0xFFFFFFFF; no RSX FIFO consumer exists), cellGcmGetLabelAddress (u8 index: after init returns the synthetic label slot 0x6E001000 + 0x10*index in r3, 256 mapped 16-byte slots of plain writable guest memory, high 32 bits cleared; fails loudly before init; no RSX consumer), cellGcmSetFlipMode (void setter: low 32 bits of r3 are mode; stores requested_vsync = (mode == 2) in RSX renderer state independent of GCM init, other modes clear it; high 32 bits ignored; leaves r3 unchanged; no GCM init check, error return or guest memory access; no RSX backend consumes it), cellGcmSetDisplayBuffer (id in the low 8 bits of r3 and offset/pitch/width/height in the low 32 bits of r4-r7, high bits ignored; id > 7 returns CELL_GCM_ERROR_FAILURE; after init records the four fields in one of eight internal CellGcmDisplayInfo slots, raises the display-buffer count to at least id + 1 and returns 0; a valid call before init fails loudly; no guest-visible display-info array or RSX consumer exists), cellGcmAddressToOffset (address in the low 32 bits of r3 and output pointer in the low 32 bits of r4, high bits ignored; before init fails loudly because no offset table exists; maps address - local_address when that 32-bit wrapping subtraction is below local_size; otherwise looks up the 1 MiB EA page address >> 20 in the 0xC00-entry ea_to_io table and accepts (io_page << 20) | (address & 0xFFFFF) only when io_page << 20 is below the modeled 256 MiB main-memory size; an unmapped 0xffff sentinel, an IO page at or above 256 MiB or an EA page outside the table returns CELL_GCM_ERROR_FAILURE 0x802100ff without writing *offset and before output-pointer checks; on success writes the big-endian u32 offset and returns 0; a null or unmapped 4-byte output range on the success path fails loudly; no RSX IO space or consumer exists), cellVideoOutSetGamma, cellSpurs attribute/initialize, job-chain attribute/create, taskset create, event-flag initialize/attach/set/wait/try-wait, task LS-pattern, context-size and create-task execution on the SPU interpreter, and all 38 public cellSync exports plus the four hidden _cellSyncLFQueue...2 NIDs with single-thread LFQueue ANY2ANY low-level push/pop; blocking waits and waiter callbacks fail loudly). Not implemented: most sys_fs/filesystem imports, the remaining cellGcmSys path (report addresses, main-memory RSX I/O space/address translation/unmap, overflow callback) and most cellSysutil/other PRX/NID libraries (next cellSpurs cellSpursJobGuardInitialize NID 0x68aaeba9), remaining PPU thread syscalls (join/detach), remaining SPU instructions (FP/vector/decimal), the full SPURS job/scheduling runtime and LV2 event queues, LV2 mutexes, most other cellSpurs and PRX/NID libraries, remaining VMX/PPE instructions, doubleword atomics, RSX GPU rendering, input/audio/storage. With ps3-run --max-steps 100000000, the real EBOOT runs the created SPU task, passes cellSpursEventFlagWait, creates a worker PPU thread, stats, opens, seeks and reads /dev_bdvd/PS3_GAME/USRDIR/common.rpf from the attached disc via sys_fs cellFsStat/cellFsOpen/cellFsLseek/cellFsRead (fd 3), cellSysutilRegisterCallback succeeds, cellGcmSys cellGcmInit2_xB70B4AD3 returns 0 (maps 0x301000 bytes at 0xC0000000, writes CellGcmContextData at 0x6E000000 and stores it at *context, records CellGcmConfig), cellGcmMapEaIoAddress returns 0 (records the 0x40000000/IO 0/0x0d000000 1 MiB page mapping), cellGcmGetConfiguration returns void (writes the 24-byte CellGcmConfig to the guest pointer), cellGcmGetControlRegister returns 0x6E000040 (the modeled control-register address), cellGcmGetLabelAddress returns 0x6E001400 (index 0x40 label slot), cellVideoOutGetState returns 0 (writes the modeled 16-byte CellVideoOutState to 0x7ffefa18), cellVideoOutGetResolution returns 0 (writes the modeled 4-byte CellVideoOutResolution 1280x720 to 0x7ffefa10), cellVideoOutGetResolutionAvailability returns 1 (boolean availability for the modeled primary 720p 16:9 mode), cellGcmSys cellGcmSetFlipMode(2) records requested_vsync=true at 70,487,535 instructions, cellGcmSys cellGcmSetDisplayBuffer(0, 0x400000, 0x1400, 0x500, 0x2d0) records display buffer 0 at 70,516,424 instructions, cellSysutil cellVideoOutConfigure no longer blocks at 70,516,511 instructions, cellGcmSys cellGcmAddressToOffset succeeds at 70,575,982 instructions, and execution currently stops after 70,639,516 instructions at cellSpurs cellSpursJobGuardInitialize (NID 0x68aaeba9, stub 0xe76e8c, HLE PC 0x3f01024c). Shaders can be translated to GLSL offline (shaders.rs) but nothing draws them yet",
             );
         }
     } else {
@@ -533,8 +583,8 @@ pub fn preflight_with_key(path: &Path, key: Option<&DiscKey>) -> BootReport {
 mod tests {
     use super::*;
     use crate::test_support::{
-        build_iso, encrypt_disc_range, gta_iv_disc_sector0, minimal_sfb, minimal_sfo, rpf2_archive,
-        rpf2_archive_le_encrypted_toc, rpf3_archive, temp_file,
+        build_iso, encrypt_disc_range, gta_iv_disc_sector0, hello_elf, minimal_sfb, minimal_sfo,
+        rpf2_archive, rpf2_archive_le_encrypted_toc, rpf3_archive, temp_file, wrap_encrypted_self,
     };
 
     fn sector0(count: u32, bounds: &[u32]) -> Vec<u8> {
@@ -858,6 +908,158 @@ mod tests {
         );
         assert_eq!(rw.failures.len(), 2, "{:?}", rw.failures);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn preflight_decrypts_encrypted_self_eboot_and_reports_loaded_payload() {
+        let sfb = minimal_sfb();
+        let sfo = minimal_sfo();
+        let elf = hello_elf(b"boot self\n", 0);
+        let eboot = wrap_encrypted_self(&elf, true);
+        let img = build_iso(&[
+            ("PS3_DISC.SFB", &sfb),
+            ("PS3_GAME/PARAM.SFO", &sfo),
+            ("PS3_GAME/USRDIR/EBOOT.BIN", &eboot),
+        ]);
+        let p = temp_file("encrypted-self-eboot-iso", &img);
+        let r = preflight(&p);
+        let _ = std::fs::remove_file(&p);
+
+        let step = |name: &str| {
+            r.steps
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing step {name}: {:?}", r.steps))
+        };
+        let eboot_step = step("EBOOT.BIN");
+        assert_eq!(eboot_step.status, StepStatus::Ok, "{}", eboot_step.detail);
+        let d = &eboot_step.detail;
+        assert!(d.contains("type APP (4)"), "{d}");
+        assert!(d.contains("1 program headers, 0 sections"), "{d}");
+        assert!(d.contains("SELF metadata decrypted (1 section(s), 2 key(s))"), "{d}");
+        assert!(
+            d.contains("1 encrypted segment(s) decrypted with the built-in APP key revision 0x0001"),
+            "{d}"
+        );
+        assert!(d.contains("1 zlib-compressed segment(s) inflated"), "{d}");
+        assert!(d.contains("ELF payload loaded"), "{d}");
+        let backend = step("execution backend");
+        assert_eq!(backend.status, StepStatus::Ok, "{}", backend.detail);
+        assert!(
+            backend.detail.contains("cellGcmInit2_xB70B4AD3 returns 0"),
+            "{}",
+            backend.detail
+        );
+        assert!(
+            backend.detail.contains("CellGcmControl {put=0x1000, get=0x1000, ref=0xFFFFFFFF} at synthetic 0x6E000040"),
+            "{}",
+            backend.detail
+        );
+        assert!(
+            backend.detail.contains("cellGcmMapEaIoAddress returns 0"),
+            "{}",
+            backend.detail
+        );
+        assert!(
+            backend.detail.contains("cellGcmGetConfiguration returns void"),
+            "{}",
+            backend.detail
+        );
+        assert!(
+            backend.detail.contains("cellGcmGetControlRegister returns 0x6E000040"),
+            "{}",
+            backend.detail
+        );
+        assert!(
+            backend.detail.contains("cellGcmGetLabelAddress returns 0x6E001400"),
+            "{}",
+            backend.detail
+        );
+        assert!(
+            backend.detail.contains("cellVideoOutGetState returns 0 (writes the modeled 16-byte CellVideoOutState to 0x7ffefa18)"),
+            "{}",
+            backend.detail
+        );
+        assert!(
+            backend.detail.contains("cellSysutil cellVideoOutGetState (videoOut=0 primary, deviceIndex=0: writes a modeled 16-byte big-endian CellVideoOutState to the guest pointer: enabled=0, RGB colorSpace=1, 6 reserved bytes zero, default resolutionId=2 (720), scanMode=1 (progressive), conversion=0, default aspect=2 (16:9), 2 reserved bytes zero, refreshRates=1 (59.94 Hz); reports the resolutionId and resolved aspect recorded by a successful cellVideoOutConfigure for primary device 0 (default 720p 16:9 before configure); returns 0;"),
+            "{}",
+            backend.detail
+        );
+        assert!(
+            backend.detail.contains("cellVideoOutGetResolution returns 0 (writes the modeled 4-byte CellVideoOutResolution 1280x720 to 0x7ffefa10)"),
+            "{}",
+            backend.detail
+        );
+        assert!(
+            backend.detail.contains("cellVideoOutGetResolutionAvailability returns 1 (boolean availability for the modeled primary 720p 16:9 mode)"),
+            "{}",
+            backend.detail
+        );
+        assert!(
+            backend.detail.contains("cellSysutil cellVideoOutConfigure (u32 videoOut, a 16-byte CellVideoOutConfiguration pointer, option and waitForEvent in the low 32 bits of r3-r6, high bits ignored: a null config returns ILLEGAL_PARAMETER 0x8002b222 first, zero pitch returns PARAMETER_OUT_OF_RANGE 0x8002b223, resolutionId 0x92 or 0xa1 returns ILLEGAL_CONFIGURATION 0x8002b221, and an unknown resolutionId or any resolutionId >= 0x81 with stereo disabled returns UNSUPPORTED_DISPLAY_MODE 0x8002b226; success records resolutionId/format/pitch and the resolved aspect (4:3 stays 4:3, AUTO or unknown becomes modeled 16:9), sets requested_vsync=true and returns 0, and updates the modeled resolutionId/aspect reported by cellVideoOutGetState for primary device 0 (default 720p 16:9 before a successful configure); videoOut, option, waitForEvent, format and aspect are not validated and option is never dereferenced; an unmapped 16-byte config fails loudly; no video backend)"),
+            "{}",
+            backend.detail
+        );
+        assert!(
+            backend.detail.contains("cellGcmSetFlipMode (void setter: low 32 bits of r3 are mode; stores requested_vsync = (mode == 2) in RSX renderer state independent of GCM init, other modes clear it; high 32 bits ignored; leaves r3 unchanged; no GCM init check, error return or guest memory access; no RSX backend consumes it)"),
+            "{}",
+            backend.detail
+        );
+        assert!(
+            backend.detail.contains("cellGcmSetDisplayBuffer (id in the low 8 bits of r3 and offset/pitch/width/height in the low 32 bits of r4-r7, high bits ignored; id > 7 returns CELL_GCM_ERROR_FAILURE; after init records the four fields in one of eight internal CellGcmDisplayInfo slots, raises the display-buffer count to at least id + 1 and returns 0; a valid call before init fails loudly; no guest-visible display-info array or RSX consumer exists)"),
+            "{}",
+            backend.detail
+        );
+        assert!(
+            backend.detail.contains("cellGcmAddressToOffset (address in the low 32 bits of r3 and output pointer in the low 32 bits of r4, high bits ignored; before init fails loudly because no offset table exists; maps address - local_address when that 32-bit wrapping subtraction is below local_size; otherwise looks up the 1 MiB EA page address >> 20 in the 0xC00-entry ea_to_io table and accepts (io_page << 20) | (address & 0xFFFFF) only when io_page << 20 is below the modeled 256 MiB main-memory size; an unmapped 0xffff sentinel, an IO page at or above 256 MiB or an EA page outside the table returns CELL_GCM_ERROR_FAILURE 0x802100ff without writing *offset and before output-pointer checks; on success writes the big-endian u32 offset and returns 0; a null or unmapped 4-byte output range on the success path fails loudly; no RSX IO space or consumer exists)"),
+            "{}",
+            backend.detail
+        );
+        assert!(
+            backend.detail.contains("cellGcmSys cellGcmSetFlipMode(2) records requested_vsync=true at 70,487,535 instructions, cellGcmSys cellGcmSetDisplayBuffer(0, 0x400000, 0x1400, 0x500, 0x2d0) records display buffer 0 at 70,516,424 instructions, cellSysutil cellVideoOutConfigure no longer blocks at 70,516,511 instructions, cellGcmSys cellGcmAddressToOffset succeeds at 70,575,982 instructions, and execution currently stops after 70,639,516 instructions at cellSpurs cellSpursJobGuardInitialize (NID 0x68aaeba9, stub 0xe76e8c, HLE PC 0x3f01024c)"),
+            "{}",
+            backend.detail
+        );
+        assert!(r.ok(), "{:?}", r.failures);
+    }
+
+    #[test]
+    fn preflight_fails_loudly_for_an_unsupported_self_key_revision() {
+        let sfb = minimal_sfb();
+        let sfo = minimal_sfo();
+        let elf = hello_elf(b"boot self\n", 0);
+        let mut eboot = wrap_encrypted_self(&elf, false);
+        eboot[8..10].copy_from_slice(&0x0002u16.to_be_bytes());
+        let img = build_iso(&[
+            ("PS3_DISC.SFB", &sfb),
+            ("PS3_GAME/PARAM.SFO", &sfo),
+            ("PS3_GAME/USRDIR/EBOOT.BIN", &eboot),
+        ]);
+        let p = temp_file("unsupported-self-key-iso", &img);
+        let r = preflight(&p);
+        let _ = std::fs::remove_file(&p);
+
+        let eboot_step = r.steps.iter().find(|s| s.name == "EBOOT.BIN").unwrap();
+        assert_eq!(eboot_step.status, StepStatus::Failed);
+        assert!(
+            eboot_step.detail.contains("SELF payload decryption failed"),
+            "{}",
+            eboot_step.detail
+        );
+        assert!(
+            eboot_step.detail.contains("key revision 0x0002"),
+            "{}",
+            eboot_step.detail
+        );
+        assert_eq!(
+            r.steps
+                .iter()
+                .find(|s| s.name == "execution backend")
+                .unwrap()
+                .status,
+            StepStatus::Skipped
+        );
+        assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
     }
 
     #[test]
