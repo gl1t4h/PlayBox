@@ -1734,6 +1734,9 @@ impl Ppc64 {
             (imports::CELL_SPURS, imports::NID_CELL_SPURS_JOB_GUARD_INITIALIZE) => {
                 self.hle_cell_spurs_job_guard_initialize()?;
             }
+            (imports::CELL_SPURS, imports::NID_CELL_SPURS_JOB_GUARD_RESET) => {
+                self.hle_cell_spurs_job_guard_reset()?;
+            }
             (imports::CELL_SYNC, nid) => self.hle_cell_sync(nid, stub)?,
             _ => {
                 let name = imports::nid_name(&library, nid)
@@ -4171,6 +4174,32 @@ impl Ppc64 {
         self.memory.write_u32(job_guard + 0x10, u32::from(request_spu_count))?;
         self.memory.write_u32(job_guard + 0x20, u32::from(auto_reset))?;
         self.memory.write_u32(job_guard + 0x30, 0)?;
+        self.gpr[3] = 0;
+        Ok(())
+    }
+
+    /// HLE `cellSpursJobGuardReset(jobGuard)`: validate the 128-byte-aligned
+    /// job guard and restore `ncount0` from `ncount1` like RPCS3. This minimal
+    /// model does not notify or run job chains.
+    fn hle_cell_spurs_job_guard_reset(&mut self) -> Result<()> {
+        const WHAT: &str = "cellSpursJobGuardReset";
+        let job_guard = self.gpr[3] as u32 as u64;
+        if job_guard == 0 {
+            self.hle_err(CELL_SPURS_JOB_ERROR_NULL_POINTER);
+            return Ok(());
+        }
+        if job_guard % 128 != 0 {
+            self.hle_err(CELL_SPURS_JOB_ERROR_ALIGN);
+            return Ok(());
+        }
+        if !self.hle_range_mapped(job_guard, CELL_SPURS_JOB_GUARD_SIZE) {
+            return Err(Error::Execution(format!(
+                "HLE {WHAT}: job guard at {job_guard:#x} is not mapped"
+            )));
+        }
+        // RPCS3 CellSpursJobGuard layout: ncount0 0x00, ncount1 0x04.
+        let ncount1 = self.memory.read_u32(job_guard + 0x04)?;
+        self.memory.write_u32(job_guard, ncount1)?;
         self.gpr[3] = 0;
         Ok(())
     }

@@ -2741,3 +2741,78 @@ instructions to 70,639,533 and stops loudly at `cellSpurs`
 `docs/GTA_IV_ANALYSIS.md`, `docs/PS3_RESEARCH.md` (section 8t),
 `crates/tombox-ps3/src/boot.rs` preflight wording, `installer/notice.rtf`,
 `docs/DEVELOPMENT_LOG.md` and `AI_README.md`.
+
+## PS3-ADR-040 - minimal cellSpurs cellSpursJobGuardReset
+
+**Date:** 2026-12-20
+
+**Problem.** After `cellSpursJobGuardInitialize` is accepted at 70,639,516
+instructions, the real GTA IV EBOOT continues 17 instructions to 70,639,533
+and calls `cellSpursJobGuardReset(0x4008c080)` (NID `0x00af2519`, stub
+`0xe76d2c`, HLE PC `0x3f010220`, LR `0xa0a72c`; r3=`0x4008c080` job guard
+pointer, r4=`0x4008c080`, r5=0, r6=0, r7=1, r8=4, r9=`0x7ffef950`, r10=5,
+r11=5, r12=`0x3f000440`, r29=0). The call must validate the 128-byte-aligned
+0x80-byte job guard, restore `ncount0` from `ncount1` and return 0 without
+running a job chain or waking SPUs.
+
+**Evidence.** RPCS3 `cellSpurs.cpp` implements
+`error_code cellSpursJobGuardReset(vm::ptr<CellSpursJobGuard> jobGuard)`:
+`CellSpursJobGuard` is `alignas(128)` and 0x80 bytes; null returns
+`CELL_SPURS_JOB_ERROR_NULL_POINTER` `0x80410a11` first; a pointer not 128-byte
+aligned returns `CELL_SPURS_JOB_ERROR_ALIGN` `0x80410a10`; otherwise
+`vm::light_op` sets `ncount0` (`atomic_be_t<u32>` at +0x00) from `ncount1`
+(`be_t<u32>` at +0x04) and returns `CELL_OK` (0). All other guard bytes stay
+unchanged.
+
+**Decision.** Add `hle_cell_spurs_job_guard_reset`, a dispatch arm for
+`cellSpurs` NID `0x00af2519` after the Initialize arm, using the existing
+`CELL_SPURS_JOB_GUARD_SIZE = 0x80`. Use the low 32 bits of r3 as jobGuard,
+ignoring high bits. Validate in order: null ->
+`CELL_SPURS_JOB_ERROR_NULL_POINTER`; not 128-byte aligned ->
+`CELL_SPURS_JOB_ERROR_ALIGN`; require the mapped 0x80-byte job guard (else
+loud `Error::Execution` naming `cellSpursJobGuardReset` and the pointer); copy
+the big-endian `ncount1` u32 to `ncount0` and return 0 in r3. Leave every
+other byte and all error paths untouched. Promote the next blocker to
+`pub const NID_CELL_SPURS_RUN_JOB_CHAIN: u32 = 0xf317_31bb`, replacing the
+hardcoded name in `nid_name` (named only, no handler). `imports.rs` marks
+`0x00af2519` implemented.
+
+**Rejected.** Option 1: implement `cellSpursRunJobChain` or a job
+scheduler/wakeup path (out of scope; name next blocker only). Option 2:
+validate alignment before null (RPCS3 checks null first). Option 3: clear/zero
+the whole guard or reset `ncount1` (RPCS3 updates only `ncount0`). Option 4:
+validate mapping before alignment (RPCS3 returns ALIGN for a misaligned
+pointer without dereferencing it). Option 5: model a lock or atomic
+reservation (`vm::light_op` is a single big-endian store; no concurrency
+exists).
+
+**Risks / limits.** The job guard and job chain are plain guest memory with no
+consumer; no SPU job runs, job-chain execution, workload signaling or wakeup
+exists. The 0x80-byte guard layout and offsets are modeled from RPCS3, not
+runtime type information. The current real EBOOT now stops at
+`cellSpursRunJobChain`; it does not proceed past that import.
+
+**Tests.** Three new `exec::tests` tests:
+`hle_cell_spurs_job_guard_reset_copies_ncount1_to_ncount0` (NID names for
+Reset and next blocker `cellSpursRunJobChain`, high-bit masking, 64-bit r3
+return 0, pattern-filled guard proving only `ncount0` changes to `ncount1`,
+canary preserved and zero-copy case),
+`hle_cell_spurs_job_guard_reset_validates_order_and_state` (null, high-bit
+zero treated as null, misaligned +4/+0x40, misaligned unmapped pointer
+`0x3000_0004` returns ALIGN before mapping, success, guard contents unchanged
+on every error) and
+`hle_cell_spurs_job_guard_reset_unmapped_pointer_fails_loudly` (`0x3000_0000`
+and `0xffff_ff80` fail loudly with `Error::Execution` containing the import
+and pointer, mapped guard unchanged).
+`cargo test --release --locked -p tombox-ps3` passes (246 unit tests and 4
+integration tests). Real EBOOT: `cellSpursJobGuardReset(0x4008c080)` at
+70,639,533 instructions is accepted (returns 0); execution continues 680
+instructions to 70,640,213 and stops loudly at `cellSpurs`
+`cellSpursRunJobChain` (NID `0xf31731bb`, stub `0xe7710c`, HLE PC
+`0x3f01029c`, LR `0xa0a6b0`; r3=`0x40087a00` job chain pointer,
+r4=`0x4008c800`, r5=0, r6=0, r7=1, r8=4, r9=`0x10`, r10=5, r11=5,
+r12=`0x3f000538`, r29=`0x780`). Docs updated: `README.md`, `CLAUDE.md`,
+`docs/COMPATIBILITY.md`, `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`,
+`docs/GTA_IV_ANALYSIS.md`, `docs/PS3_RESEARCH.md` (section 8u),
+`crates/tombox-ps3/src/boot.rs` preflight wording, `installer/notice.rtf`,
+`docs/DEVELOPMENT_LOG.md` and `AI_README.md`.

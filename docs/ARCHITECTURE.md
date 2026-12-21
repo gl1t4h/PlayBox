@@ -176,11 +176,12 @@ The preflight never claims a game can run when a required layer is missing.
   intercepts HLE trap PCs and dispatches to the HLE handlers. The real GTA IV
   EBOOT entry `0x10e6e20` is an OPD descriptor and resolves to PC `0x10230`
   and r2/TOC `0x113b270` (28,467,200 bytes mapped = `0x1b26000` including HLE
-  pages and the stack); execution reaches 70,639,533 instructions (VMX/AltiVec
+  pages and the stack); execution reaches 70,640,213 instructions (VMX/AltiVec
   subset, `mftb`, FP estimates and FP convert/round instructions,
   `sys_spu_initialize`, the `cellSpurs` set-up calls including
-  `cellSpursJobGuardInitialize` and the first SPURS task
-  on the SPU interpreter); the task signals `cellSpursEventFlagWait` and
+  `cellSpursJobGuardInitialize` and `cellSpursJobGuardReset` and the first
+  SPURS task on the SPU interpreter); the task signals
+  `cellSpursEventFlagWait` and
   blocks in `WAIT_SIGNAL`, `sysPrxForUser` `sys_ppu_thread_create` then
   creates a second PPU thread (OPD entry, own stack/TLS, cooperative
   round-robin scheduler); with the disc attached (`run_disc_with_key`),
@@ -207,12 +208,14 @@ The preflight never claims a game can run when a required layer is missing.
   records display buffer 0 at 70,516,424 instructions, `cellVideoOutConfigure`
   at 70,516,511 instructions no longer stops execution, `cellGcmAddressToOffset`
   succeeds at 70,575,982 instructions (writes local offset `0x00b08000` to
-  `0x40087604`, returns 0), `cellSpursJobGuardInitialize(0x40087a00,
-  0x4008c080, 1, 0, 1)` succeeds at 70,639,516 instructions (clears/fills the
-  0x80-byte job guard and returns 0), and execution continues 17 instructions
-  to 70,639,533 where it stops loudly at the unimplemented `cellSpurs`
-  `cellSpursJobGuardReset` import (NID `0x00af2519`, stub `0xe76d2c`, HLE
-  PC `0x3f010220`).
+  `0x40087604`, returns 0),
+  `cellSpursJobGuardInitialize(0x40087a00, 0x4008c080, 1, 0, 1)` succeeds at
+  70,639,516 instructions (clears/fills the 0x80-byte job guard and returns
+  0), `cellSpursJobGuardReset(0x4008c080)` succeeds at 70,639,533 instructions
+  (restores `ncount0` from `ncount1` and returns 0), and execution continues
+  680 instructions to 70,640,213 where it stops loudly at the unimplemented
+  `cellSpurs` `cellSpursRunJobChain` import (NID `0xf31731bb`, stub
+  `0xe7710c`, HLE PC `0x3f01029c`).
   PPU threads: `threads` holds saved per-thread register state, priority,
   exit code and block reason; the main thread is id 1 at index 0. New threads
   use ids from 2, map a 64 KiB-aligned stack from `0x2000_0000` and, after
@@ -310,7 +313,7 @@ limit is 50,000,000 instructions. Unsupported SELF key revisions/self types,
 (error names library, NID, stub and HLE PC), non-executable `EBOOT.BIN` files
 and unknown syscalls fail loudly. On the real GTA IV EBOOT the loader
 succeeds, the OPD entry resolves to PC `0x10230` / TOC `0x113b270`, 194
-imports are bound, and the run reaches 70,639,533 instructions: the SPURS
+imports are bound, and the run reaches 70,640,213 instructions: the SPURS
 created by `cellSpursCreateTask` runs on the SPU interpreter, sets event flag
 `0x195b400`, lets `cellSpursEventFlagWait` succeed and blocks in the
 `WAIT_SIGNAL` syscall; `sysPrxForUser` `sys_ppu_thread_create` then creates a
@@ -337,11 +340,13 @@ records `requested_vsync=true` at 70,487,535 instructions,
 `cellGcmSetDisplayBuffer` records display buffer 0 at 70,516,424 instructions,
 `cellVideoOutConfigure` at 70,516,511 instructions no longer stops execution,
 `cellGcmAddressToOffset` succeeds at 70,575,982 instructions (writes local
-offset `0x00b08000` to `0x40087604`, returns 0), `cellSpursJobGuardInitialize`
-succeeds at 70,639,516 instructions (clears/fills the 0x80-byte job guard and
-returns 0), and the run continues 17 instructions to 70,639,533 where it stops
-loudly at the unimplemented `cellSpurs` `cellSpursJobGuardReset` import (NID
-`0x00af2519`, stub `0xe76d2c`, HLE PC `0x3f010220`).
+offset `0x00b08000` to `0x40087604`, returns 0),
+`cellSpursJobGuardInitialize` succeeds at 70,639,516 instructions
+(clears/fills the 0x80-byte job guard and returns 0),
+`cellSpursJobGuardReset(0x4008c080)` succeeds at 70,639,533 instructions
+(restores `ncount0` from `ncount1` and returns 0), and the run continues 680
+instructions to 70,640,213 where it stops loudly at the unimplemented
+`cellSpurs` `cellSpursRunJobChain` import (NID `0xf31731bb`, stub `0xe7710c`, HLE PC `0x3f01029c`).
 
 ### 5. PRX / NID system-library layer — ET_EXEC imports and HLE subset implemented
 
@@ -507,9 +512,15 @@ loudly at the unimplemented `cellSpurs` `cellSpursJobGuardReset` import (NID
   `requestSpuCount` +0x10 and `autoReset` +0x20 as u32, `zero` +0x30 = 0, and
   returns 0; errors leave the guard untouched; unmapped/partially mapped
   jobChain or jobGuard fails loudly with `Execution` before any write);
-  `cellSpurs` subset: attribute/initialize,
-  job-chain attribute initialize/halt-on-error/create, job-guard initialize,
-  taskset create,
+  `cellSpurs` `cellSpursJobGuardReset` (RPCS3 error_code wrapper: low 32 bits
+  of r3 are the job guard pointer, high bits ignored; null pointer returns
+  `CELL_SPURS_JOB_ERROR_NULL_POINTER` `0x80410a11` first, pointer not 128-byte
+  aligned returns `CELL_SPURS_JOB_ERROR_ALIGN` `0x80410a10`, then the mapped
+  0x80-byte job guard is required (unmapped fails loudly with `Execution`);
+  success writes `ncount0` +0x00 from `ncount1` +0x04 big-endian, leaves all
+  other guard bytes untouched and returns 0); `cellSpurs` subset:
+  attribute/initialize,
+  job-chain attribute initialize/halt-on-error/create, job-guard initialize/reset, taskset create,
   event-flag initialize/attach/wait/try-wait, task LS-pattern/context-size/
   generate-LS-pattern, and `cellSpursCreateTask` (fills and validates guest
   structures, builds the task from its `TaskInfo` and ELF, runs it on the SPU
@@ -543,10 +554,17 @@ loudly at the unimplemented `cellSpurs` `cellSpursJobGuardReset` import (NID
   `0xe76e8c`, HLE PC `0x3f01024c`, LR `0xa0a774`; r3=`0x40087a00` job chain
   pointer, r4=`0x4008c080` job guard pointer, r5=1 notifyCount, r6=0
   requestSpuCount, r7=1 autoReset) succeeds at 70,639,516 instructions
-  (clears/fills the 0x80-byte job guard and returns 0), and the run continues
-  17 instructions to 70,639,533 where it stops loudly at `cellSpurs`
+  (clears/fills the 0x80-byte job guard and returns 0),
   `cellSpursJobGuardReset` (NID `0x00af2519`, stub `0xe76d2c`, HLE PC
-  `0x3f010220`, LR `0xa0a72c`)
+  `0x3f010220`, LR `0xa0a72c`; r3=`0x4008c080` job guard pointer,
+  r4=`0x4008c080`, r5=0, r6=0, r7=1, r8=4, r9=`0x7ffef950`, r10=5, r11=5,
+  r12=`0x3f000440`, r29=0) succeeds at 70,639,533 instructions (restores
+  `ncount0` from `ncount1` and returns 0), and the run continues 680
+  instructions to 70,640,213 where it stops loudly at `cellSpurs`
+  `cellSpursRunJobChain` (NID `0xf31731bb`, stub `0xe7710c`, HLE PC
+  `0x3f01029c`, LR `0xa0a6b0`; r3=`0x40087a00` job chain pointer,
+  r4=`0x4008c800`, r5=0, r6=0, r7=1, r8=4, r9=`0x10`, r10=5, r11=5,
+  r12=`0x3f000538`, r29=`0x780`)
   after the SPU task sets event flag
   `0x195b400`, blocks in `WAIT_SIGNAL`, the first worker PPU thread blocks and
   wakes on semaphores, `sys_fs` `cellFsStat`, `cellFsOpen`, `cellFsLseek` and
@@ -580,14 +598,14 @@ loudly at the unimplemented `cellSpurs` `cellSpursJobGuardReset` import (NID
   `cellVideoOutConfigure` (implemented), `cellGcmSys` NID `0x21ac3697` as
   `cellGcmAddressToOffset` (implemented), `cellSpurs` NID `0x68aaeba9` as
   `cellSpursJobGuardInitialize` (implemented) and `cellSpurs` NID `0x00af2519`
-  as `cellSpursJobGuardReset` (not implemented yet).
+  as `cellSpursJobGuardReset` (implemented) and `cellSpurs` NID `0xf31731bb`
+  as `cellSpursRunJobChain` (not implemented yet).
 - Not started: `ET_DYN`/PRX loading, export tables, relocation tables, the
   remaining SPURS scheduling/wakeup runtime, most `sys_fs`/filesystem imports,
   `cellSysutilCheckCallback`/callback delivery, the remaining `cellGcmSys`
   path (report addresses, main-memory RSX I/O space/reverse
   translation/unmap, overflow callback), and most other `cellSpurs`/PRX/NID
-  HLE libraries (next `cellSpurs` `cellSpursJobGuardReset`, NID
-  `0x00af2519`),
+  HLE libraries (next `cellSpurs` `cellSpursRunJobChain`, NID `0xf31731bb`),
   remaining PPU thread syscalls
   (join/detach/yield) and LV2 event queues.
 
@@ -666,6 +684,6 @@ Window, input, audio, storage and timing behind host-agnostic interfaces.
 1. Open the disc image and read `PARAM.SFO`. — done
 2. Locate and parse `EBOOT.BIN` (SELF or ELF) and the RPF2/RPF3 packages. — done for plain data and, with the disc key, for the retail test disc: disc sectors are decrypted on read, all 38 `.rpf` packages parse (RAGE TOC decrypted, compressed files inflate), and the `EBOOT.BIN` SELF metadata (7 sections, 52 keys) plus 5 encrypted segments decrypt with the built-in public APP loader key revision `0x0001` (0 compressed segments)
 3. Load the ELF segments and PRX dependencies. — plain ELF64 ET_EXEC and SELF payload loading done, including the real `EBOOT.BIN` payload (28,467,200 bytes mapped = `0x1b26000`); ET_EXEC PRX import tables are parsed and bound to HLE descriptors; loaded PRX/`ET_DYN` dependencies not started
-4. Start the Cell PPE at the entry point with the LV2 environment. — PPE interpreter (including VMX subset, `mftb`, FP estimates), ET_EXEC/SELF loader with PS3 OPD entry resolution, PS3 process-entry registers/TLS, LV2 syscall subset and cooperative PPU thread execution done; real EBOOT execution resolves entry `0x10e6e20` to PC `0x10230` / TOC `0x113b270`, binds 15 libraries / 194 imports, reaches 70,639,533 instructions (including the first SPURS task on the SPU interpreter, which signals `cellSpursEventFlagWait` and blocks in `WAIT_SIGNAL`, the first worker PPU thread with semaphore blocking/wakeup, and `sys_fs` `cellFsStat`/`cellFsOpen`/`cellFsLseek`/`cellFsRead` handling `/dev_bdvd/PS3_GAME/USRDIR/common.rpf` from the attached disc), `cellSysutilRegisterCallback` succeeds, `cellGcmInit2_xB70B4AD3` completes the minimal local-memory GCM initialization, `cellGcmMapEaIoAddress` records the 208 MiB EA/IO page mapping, `cellGcmGetConfiguration` writes the recorded 24-byte config to the guest pointer, `cellGcmGetControlRegister` returns the modeled control-register address `0x6E000040`, `cellGcmGetLabelAddress(0x40)` returns the mapped label slot `0x6E001400`, `cellVideoOutGetState` writes the modeled 16-byte primary state (default 720p 16:9 before configure) and returns 0, `cellVideoOutGetResolution` writes the modeled 4-byte 1280x720 resolution and returns 0, `cellVideoOutGetResolutionAvailability` returns 1 for the modeled primary 720p 16:9 mode at 70,487,443 instructions, `cellGcmSetFlipMode(2)` records `requested_vsync=true` at 70,487,535 instructions, `cellGcmSetDisplayBuffer` records display buffer 0 at 70,516,424 instructions, `cellVideoOutConfigure` at 70,516,511 instructions no longer stops execution, `cellGcmAddressToOffset` succeeds at 70,575,982 instructions (writes local offset `0x00b08000` to `0x40087604` and returns 0), `cellSpursJobGuardInitialize` succeeds at 70,639,516 instructions (clears/fills the 0x80-byte job guard and returns 0), and execution continues 17 instructions to 70,639,533 where it stops loudly at `cellSpurs` `cellSpursJobGuardReset` (NID `0x00af2519`, stub `0xe76d2c`, HLE PC `0x3f010220`)
-5. Serve syscalls and PRX imports from HLE libraries. — LV2 subset done (including semaphores, cooperative PPU thread create/exit/blocking and `sys_spu_initialize`); ET_EXEC import HLE subset done (TLS, lwmutex, system time, thread id/create/exit, atexit, `sys_fs` `cellFsStat`/`cellFsOpen`/`cellFsLseek`/`cellFsRead` minimal VFS with attached-disc `/dev_bdvd` read and descriptor offsets, net init/netctl, sysmodule, video gamma, cellSysutilRegisterCallback, minimal `cellGcmSys` `cellGcmInit2_xB70B4AD3` local-memory init, `cellGcmMapEaIoAddress` page-map recording, `cellGcmGetConfiguration` config copy, `cellGcmGetControlRegister` control-register address return, `cellGcmGetLabelAddress` label-slot return, `cellGcmSetFlipMode` requested-vsync boolean recording, `cellGcmSetDisplayBuffer` display-buffer slot/count recording, `cellGcmAddressToOffset` local/EA-to-IO offset translation, `cellSpursJobGuardInitialize` job-guard validation/initialization, `cellVideoOutConfigure` config validation/recording, `cellVideoOutGetState` modeled state return, `cellVideoOutGetResolution` modeled resolution return, `cellVideoOutGetResolutionAvailability` modeled primary availability return, cellSpurs attribute/job-chain/taskset/event-flag/task bookkeeping and `cellSpursCreateTask` SPU task execution, all 38 public cellSync exports plus hidden ...2 NIDs with ANY2ANY low-level push/pop; blocking waits/waiter callbacks fail loudly); remaining `sys_fs`/filesystem imports, the remaining `cellGcmSys` path (report addresses, main-memory RSX I/O space/reverse translation/unmap, overflow callback) and `cellSysutil` callbacks and the RSX display/flip path (next `cellSpurs` `cellSpursJobGuardReset`, NID `0x00af2519`), LV2 event queues, SPURS scheduling/wakeup, remaining thread syscalls and most other PRX/NID libraries are not started
+4. Start the Cell PPE at the entry point with the LV2 environment. — PPE interpreter (including VMX subset, `mftb`, FP estimates), ET_EXEC/SELF loader with PS3 OPD entry resolution, PS3 process-entry registers/TLS, LV2 syscall subset and cooperative PPU thread execution done; real EBOOT execution resolves entry `0x10e6e20` to PC `0x10230` / TOC `0x113b270`, binds 15 libraries / 194 imports, reaches 70,640,213 instructions (including the first SPURS task on the SPU interpreter, which signals `cellSpursEventFlagWait` and blocks in `WAIT_SIGNAL`, the first worker PPU thread with semaphore blocking/wakeup, and `sys_fs` `cellFsStat`/`cellFsOpen`/`cellFsLseek`/`cellFsRead` handling `/dev_bdvd/PS3_GAME/USRDIR/common.rpf` from the attached disc), `cellSysutilRegisterCallback` succeeds, `cellGcmInit2_xB70B4AD3` completes the minimal local-memory GCM initialization, `cellGcmMapEaIoAddress` records the 208 MiB EA/IO page mapping, `cellGcmGetConfiguration` writes the recorded 24-byte config to the guest pointer, `cellGcmGetControlRegister` returns the modeled control-register address `0x6E000040`, `cellGcmGetLabelAddress(0x40)` returns the mapped label slot `0x6E001400`, `cellVideoOutGetState` writes the modeled 16-byte primary state (default 720p 16:9 before configure) and returns 0, `cellVideoOutGetResolution` writes the modeled 4-byte 1280x720 resolution and returns 0, `cellVideoOutGetResolutionAvailability` returns 1 for the modeled primary 720p 16:9 mode at 70,487,443 instructions, `cellGcmSetFlipMode(2)` records `requested_vsync=true` at 70,487,535 instructions, `cellGcmSetDisplayBuffer` records display buffer 0 at 70,516,424 instructions, `cellVideoOutConfigure` at 70,516,511 instructions no longer stops execution, `cellGcmAddressToOffset` succeeds at 70,575,982 instructions (writes local offset `0x00b08000` to `0x40087604` and returns 0), `cellSpursJobGuardInitialize` succeeds at 70,639,516 instructions (clears/fills the 0x80-byte job guard and returns 0), `cellSpursJobGuardReset` (NID `0x00af2519`, stub `0xe76d2c`, HLE PC `0x3f010220`) succeeds at 70,639,533 instructions (restores `ncount0` from `ncount1` and returns 0), and execution continues 680 instructions to 70,640,213 where it stops loudly at `cellSpurs` `cellSpursRunJobChain` (NID `0xf31731bb`, stub `0xe7710c`, HLE PC `0x3f01029c`)
+5. Serve syscalls and PRX imports from HLE libraries. — LV2 subset done (including semaphores, cooperative PPU thread create/exit/blocking and `sys_spu_initialize`); ET_EXEC import HLE subset done (TLS, lwmutex, system time, thread id/create/exit, atexit, `sys_fs` `cellFsStat`/`cellFsOpen`/`cellFsLseek`/`cellFsRead` minimal VFS with attached-disc `/dev_bdvd` read and descriptor offsets, net init/netctl, sysmodule, video gamma, cellSysutilRegisterCallback, minimal `cellGcmSys` `cellGcmInit2_xB70B4AD3` local-memory init, `cellGcmMapEaIoAddress` page-map recording, `cellGcmGetConfiguration` config copy, `cellGcmGetControlRegister` control-register address return, `cellGcmGetLabelAddress` label-slot return, `cellGcmSetFlipMode` requested-vsync boolean recording, `cellGcmSetDisplayBuffer` display-buffer slot/count recording, `cellGcmAddressToOffset` local/EA-to-IO offset translation, `cellSpursJobGuardInitialize`/`cellSpursJobGuardReset` job-guard validation/initialization/reset, `cellVideoOutConfigure` config validation/recording, `cellVideoOutGetState` modeled state return, `cellVideoOutGetResolution` modeled resolution return, `cellVideoOutGetResolutionAvailability` modeled primary availability return, cellSpurs attribute/job-chain/taskset/event-flag/task bookkeeping and `cellSpursCreateTask` SPU task execution, all 38 public cellSync exports plus hidden ...2 NIDs with ANY2ANY low-level push/pop; blocking waits/waiter callbacks fail loudly); remaining `sys_fs`/filesystem imports, the remaining `cellGcmSys` path (report addresses, main-memory RSX I/O space/reverse translation/unmap, overflow callback) and `cellSysutil` callbacks and the RSX display/flip path (next `cellSpurs` `cellSpursRunJobChain`, NID `0xf31731bb`), LV2 event queues, SPURS scheduling/wakeup, remaining thread syscalls and most other PRX/NID libraries are not started
 6. Initialize the RSX GPU backend and present the first frame. — CgBinaryProgram to GLSL 330 text translation done; command stream, host GPU backend and presentation not started

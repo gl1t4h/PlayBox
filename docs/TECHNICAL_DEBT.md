@@ -170,13 +170,15 @@ Honest ledger for the PS3 port. Updated continuously.
   no longer blocks, `cellGcmAddressToOffset` succeeds at 70,575,982
   instructions (writes local offset `0x00b08000` and returns 0),
   `cellSpursJobGuardInitialize` succeeds at 70,639,516 instructions
-  (clears/fills the 0x80-byte job guard and returns 0), and the real
-  EBOOT now stops after 70,639,533 instructions at `cellSpurs`
-  `cellSpursJobGuardReset` (NID `0x00af2519`, stub `0xe76d2c`, HLE PC
-  `0x3f010220`), because most filesystem
-  imports, the remaining `cellGcmSys` path, `cellSysutilCheckCallback`/callback
-  delivery, `cellSpursJobGuardReset`, event queues, remaining
-  PPU thread syscalls and the SPURS wakeup/scheduling path are not implemented.
+  (clears/fills the 0x80-byte job guard and returns 0),
+  `cellSpursJobGuardReset` succeeds at 70,639,533 instructions (restores
+  `ncount0` from `ncount1` and returns 0), and the real EBOOT now stops after
+  70,640,213 instructions at `cellSpurs` `cellSpursRunJobChain` (NID
+  `0xf31731bb`, stub `0xe7710c`, HLE PC `0x3f01029c`), because most
+  filesystem imports, the remaining `cellGcmSys` path,
+  `cellSysutilCheckCallback` /callback delivery, `cellSpursRunJobChain`,
+  event queues, remaining PPU thread syscalls and the SPURS wakeup/scheduling
+  path are not implemented.
   `ET_DYN`/PRX loading, module export tables and relocations are not
   implemented. See "PPE interpreter (`ppc.rs`)" below.
 - **RSX GPU backend** (command stream decoding, resources, host renderer that
@@ -372,9 +374,10 @@ Honest ledger for the PS3 port. Updated continuously.
   (availability called at 70,487,443 instructions, `cellGcmSetFlipMode` at
   70,487,535, `cellGcmSetDisplayBuffer` at 70,516,424, `cellVideoOutConfigure`
   at 70,516,511, `cellGcmAddressToOffset` at 70,575,982,
-  `cellSpursJobGuardInitialize` at 70,639,516; 70,639,533 instructions
-  executed) and stops loudly at `cellSpurs` `cellSpursJobGuardReset`
-  (NID `0x00af2519`, stub `0xe76d2c`, HLE PC `0x3f010220`) after `sys_fs`
+  `cellSpursJobGuardInitialize` at 70,639,516, `cellSpursJobGuardReset` at
+  70,639,533; 70,640,213 instructions executed) and stops loudly at
+  `cellSpurs` `cellSpursRunJobChain` (NID `0xf31731bb`, stub `0xe7710c`, HLE
+  PC `0x3f01029c`) after `sys_fs`
   `cellFsStat`, `cellFsOpen`, `cellFsLseek` and
   `cellFsRead` handle `/dev_bdvd/PS3_GAME/USRDIR/common.rpf` from the attached
   disc (`cellFsOpen` returns fd 3, `cellFsLseek` writes position 0,
@@ -395,9 +398,11 @@ Honest ledger for the PS3 port. Updated continuously.
   `cellVideoOutGetResolutionAvailability` returns 1 for the modeled primary
   720p 16:9 mode, `cellVideoOutConfigure` at 70,516,511 instructions no longer
   blocks, `cellGcmAddressToOffset` succeeds at 70,575,982 instructions (local
-  address `0xc0b08000` maps to offset `0x00b08000`, returns 0), and the run
-  stops at `cellSpurs` `cellSpursJobGuardReset` (NID `0x00af2519`, stub
-  `0xe76d2c`, HLE PC `0x3f010220`) after 70,639,533 instructions.
+  address `0xc0b08000` maps to offset `0x00b08000`, returns 0),
+  `cellSpursJobGuardReset` succeeds at 70,639,533 instructions (restores
+  `ncount0` from `ncount1` and returns 0), and the run stops at `cellSpurs`
+  `cellSpursRunJobChain` (NID `0xf31731bb`, stub `0xe7710c`, HLE PC
+  `0x3f01029c`) after 70,640,213 instructions.
 - `ppc.rs` is one large module; load/store handling uses shared helpers
   (`gpr_load`, `gpr_store`, `fp_load`, `fp_store`), but splitting
   memory/integer/FP code is future cleanup.
@@ -420,7 +425,7 @@ Honest ledger for the PS3 port. Updated continuously.
   pages and the 1 MiB stack). `Ppc64::step` intercepts HLE trap PCs and
   dispatches implemented HLE handlers; unknown imports fail loudly with
   library, NID, name, stub and HLE PC. Real EBOOT: 15 libraries, 194 imports,
-  70,639,533 instructions: the SPURS task created by `cellSpursCreateTask`
+  70,640,213 instructions: the SPURS task created by `cellSpursCreateTask`
   runs on the SPU interpreter, sets event flag `0x195b400` and blocks in
   `WAIT_SIGNAL`; `cellSpursEventFlagWait` passes, `sys_ppu_thread_create`
   creates a worker PPU thread with its own stack and TLS, `sys_fs` `cellFsStat`,
@@ -447,17 +452,20 @@ Honest ledger for the PS3 port. Updated continuously.
   no longer blocks, `cellGcmAddressToOffset` succeeds at 70,575,982
   instructions (writes local offset `0x00b08000` and returns 0),
   `cellSpursJobGuardInitialize` succeeds at 70,639,516 instructions
-  (clears/fills the 0x80-byte job guard and returns 0), and execution
-  continues 17 instructions to 70,639,533 where it fails loudly at
-  `cellSpurs` `cellSpursJobGuardReset` (NID `0x00af2519`, stub `0xe76d2c`,
-  HLE PC `0x3f010220`). The `cellSpurs` subset validates
+  (clears/fills the 0x80-byte job guard and returns 0),
+  `cellSpursJobGuardReset` succeeds at 70,639,533 instructions (restores
+  `ncount0` from `ncount1` and returns 0), and execution continues 680
+  instructions to 70,640,213 where it fails loudly at `cellSpurs`
+  `cellSpursRunJobChain` (NID `0xf31731bb`, stub `0xe7710c`, HLE PC
+  `0x3f01029c`). The `cellSpurs` subset validates
   attribute/CellSpurs/taskset/event-flag/job-chain/task pointers, alignment,
   revision, `nSpus` 1..=8, prefix <= 15 bytes and group type 0/0x18, fills the
   guest structures (handler thread sentinels `0x0000_0000_ffff_ffff`), creates
   job chains, tasksets and task slots, implements event-flag
-  initialize/attach/set/wait/try-wait, `cellSpursJobGuardInitialize`
-  (RPCS3 pointer/alignment/workloadId validation; clears/fills the 0x80-byte
-  job guard) and task LS-pattern helpers, and
+  initialize/attach/set/wait/try-wait, `cellSpursJobGuardInitialize` (RPCS3
+  pointer/alignment/workloadId validation; clears/fills the 0x80-byte job
+  guard), `cellSpursJobGuardReset` (RPCS3 pointer/alignment validation; copies
+  `ncount1` to `ncount0` only) and task LS-pattern helpers, and
   `cellSpursCreateTask` builds the task from its `TaskInfo` and ELF and runs
   it on the SPU interpreter until it blocks or exits; it does not create SPU
   threads or LV2 event queues, and blocking event-flag waits without a ready
@@ -593,8 +601,7 @@ Honest ledger for the PS3 port. Updated continuously.
   fail-loud unknown PRX import, malformed PRX import tables). On the real GTA
   IV disc, `run_disc_with_key` loads the decrypted EBOOT payload, resolves
   entry `0x10e6e20` to PC `0x10230` / TOC `0x113b270`, binds 15 libraries /
-  194 imports, and with a 100,000,000-step limit reaches 70,639,533
-  instructions (including a 208 MiB
+  194 imports, and with a 100,000,000-step limit reaches 70,640,213 instructions (including a 208 MiB
   `sys_memory_allocate`, VMX/lvx code, FP estimates, `sys_spu_initialize`,
   the `cellSpurs` job-chain/job-guard/taskset/event-flag/task set-up and
   `cellSpursCreateTask`). The created SPU task sets event flag `0x195b400`,
@@ -624,13 +631,15 @@ Honest ledger for the PS3 port. Updated continuously.
   no longer blocks, `cellGcmAddressToOffset` succeeds at 70,575,982
   instructions (writes local offset `0x00b08000` and returns 0),
   `cellSpursJobGuardInitialize` succeeds at 70,639,516 instructions
-  (clears/fills the 0x80-byte job guard and returns 0), and the run
-  then fails loudly after 70,639,533 instructions at `cellSpurs`
-  `cellSpursJobGuardReset` (NID `0x00af2519`, stub `0xe76d2c`, HLE PC
-  `0x3f010220`) with `ExecutionFailed` and exit 1. The
+  (clears/fills the 0x80-byte job guard and returns 0),
+  `cellSpursJobGuardReset` succeeds at 70,639,533 instructions (restores
+  `ncount0` from `ncount1` and returns 0), and the run then fails loudly after
+  70,640,213 instructions at `cellSpurs` `cellSpursRunJobChain` (NID
+  `0xf31731bb`, stub `0xe7710c`, HLE PC `0x3f01029c`) with
+  `ExecutionFailed` and exit 1. The
   launcher uses the 50,000,000 default limit and stops with `RunLimitReached {
   steps: 50000000 }` at PC `0x988c04` (exit 1) before that import. Only those
-  70,639,533 instructions of the real game have executed with `--max-steps
+  70,640,213 instructions of the real game have executed with `--max-steps
   100000000`.
 
 ### RSX shader translation (`rsx.rs`) and precompilation (`shaders.rs`)
@@ -793,7 +802,7 @@ Honest ledger for the PS3 port. Updated continuously.
   payload loaded and fails for `ET_DYN`/PRX modules or unloadable executables.
   It does not check relocations or whether every import has an HLE handler: a
   real title still stops on its first unimplemented import or unsupported
-  feature (observed: 70,639,533 instructions from PC `0x10230`; the SPURS task
+  feature (observed: 70,640,213 instructions from PC `0x10230`; the SPURS task
   signals `cellSpursEventFlagWait` and blocks, `sys_ppu_thread_create` starts
   a worker PPU thread, `sys_fs` `cellFsStat`, `cellFsOpen`, `cellFsLseek` and
   `cellFsRead` succeed for `/dev_bdvd/PS3_GAME/USRDIR/common.rpf` from the
@@ -814,10 +823,11 @@ Honest ledger for the PS3 port. Updated continuously.
   at 70,516,511 instructions no longer blocks, `cellGcmAddressToOffset`
   succeeds at 70,575,982 instructions (writes local offset `0x00b08000` to
   `0x40087604`, returns 0), `cellSpursJobGuardInitialize` succeeds at
-  70,639,516 instructions (clears/fills the 0x80-byte job guard and returns 0),
-  then the run stops after 70,639,533 instructions at the unimplemented
-  `cellSpurs` `cellSpursJobGuardReset` import (NID `0x00af2519`, stub
-  `0xe76d2c`, HLE PC `0x3f010220`)).
+  70,639,516 instructions (clears/fills the 0x80-byte job guard and returns
+  0), `cellSpursJobGuardReset` succeeds at 70,639,533 instructions (restores
+  `ncount0` from `ncount1` and returns 0), then the run stops after 70,640,213
+  instructions at the unimplemented `cellSpurs` `cellSpursRunJobChain` import
+  (NID `0xf31731bb`, stub `0xe7710c`, HLE PC `0x3f01029c`)).
 
 ### Launcher (`tombox-launcher`)
 
@@ -846,7 +856,7 @@ Honest ledger for the PS3 port. Updated continuously.
   (`0x10e6e20` -> PC `0x10230`, TOC `0x113b270`), binds 15 libraries / 194
   imports and stops at the 50,000,000 instruction limit (PC `0x988c04`,
   `RunLimitReached { steps: 50000000 }`, exit 1). With `ps3-run --max-steps
-  100000000`, execution reaches 70,639,533 instructions: the SPU task signals
+  100000000`, execution reaches 70,640,213 instructions: the SPU task signals
   `cellSpursEventFlagWait` and blocks in `WAIT_SIGNAL`,
   `sys_ppu_thread_create` starts a worker PPU thread, `sys_fs` `cellFsStat`,
   `cellFsOpen`, `cellFsLseek` and `cellFsRead` handle
@@ -868,10 +878,12 @@ Honest ledger for the PS3 port. Updated continuously.
   at 70,516,511 instructions no longer blocks, `cellGcmAddressToOffset`
   succeeds at 70,575,982 instructions (writes local offset `0x00b08000` and
   returns 0), `cellSpursJobGuardInitialize` succeeds at 70,639,516
-  instructions (clears/fills the 0x80-byte job guard and returns 0), then the
-  run reports `ExecutionFailed` after 70,639,533
-  instructions at the unimplemented `cellSpurs` `cellSpursJobGuardReset`
-  import (NID `0x00af2519`, stub `0xe76d2c`, HLE PC `0x3f010220`), exit 1.
+  instructions (clears/fills the 0x80-byte job guard and returns 0),
+  `cellSpursJobGuardReset` succeeds at 70,639,533 instructions (restores
+  `ncount0` from `ncount1` and returns 0), then the run reports
+  `ExecutionFailed` after 70,640,213 instructions at the unimplemented
+  `cellSpurs` `cellSpursRunJobChain` import (NID `0xf31731bb`, stub
+  `0xe7710c`, HLE PC `0x3f01029c`), exit 1.
   The GUI controls and the run
   path were not clicked/viewed in the GUI; headless flows and unit tests cover
   them.
@@ -930,7 +942,7 @@ plaintext `ICON0.PNG`), the `EBOOT.BIN` SELF metadata (7 sections, 52 keys) and
 TOC `0x113b270`). Process entry, PT_TLS and the 15-library/194-import PRX
 libstub table are parsed and bound to HLE descriptors. `ps3-boot --dkey`
 passes preflight (exit 0). `ps3-run --max-steps 100000000` reaches execution
-and runs 70,639,533 real instructions (including VMX/lvx code, FP estimates,
+and runs 70,640,213 real instructions (including VMX/lvx code, FP estimates,
 `sys_spu_initialize`,
 the `cellSpurs` job-chain/job-guard/taskset/event-flag/task set-up,
 `cellSpursCreateTask`, `cellSyncMutexInitialize`, the first SPURS task on
@@ -960,10 +972,11 @@ records display buffer 0 at 70,516,424 instructions, `cellVideoOutConfigure`
 at 70,516,511 instructions no longer blocks, `cellGcmAddressToOffset`
 succeeds at 70,575,982 instructions (writes local offset `0x00b08000` and
 returns 0), `cellSpursJobGuardInitialize` succeeds at 70,639,516 instructions
-(clears/fills the 0x80-byte job guard and returns 0), then execution stops
-loudly after 70,639,533 instructions at
-`cellSpurs` `cellSpursJobGuardReset` (NID `0x00af2519`, stub `0xe76d2c`,
-HLE PC `0x3f010220`); the launcher uses the
+(clears/fills the 0x80-byte job guard and returns 0), `cellSpursJobGuardReset`
+succeeds at 70,639,533 instructions (restores `ncount0` from `ncount1` and
+returns 0), then execution stops loudly after 70,640,213 instructions at
+`cellSpurs` `cellSpursRunJobChain` (NID `0xf31731bb`, stub `0xe7710c`, HLE
+PC `0x3f01029c`); the launcher uses the
 50,000,000 default limit and stops with `RunLimitReached { steps: 50000000 }`
 at PC `0x988c04` (exit 1) before that import. The rest of the game has not
 executed yet, and the interpreter is
@@ -972,7 +985,8 @@ thread semaphore tests, `sys_fs`
 `cellFsStat`/`cellFsOpen`/`cellFsLseek`/`cellFsRead` tests and SPU unit tests.
 GTA IV still needs most filesystem imports, the remaining `cellGcmSys` path
 (report addresses, RSX I/O space/reverse translation/unmap),
-`cellSysutilCheckCallback`/callback delivery and the RSX display/flip path (next `cellSpurs` `cellSpursJobGuardReset`, NID `0x00af2519`),
+`cellSysutilCheckCallback` /callback delivery and the RSX display/flip path
+(next `cellSpurs` `cellSpursRunJobChain`, NID `0xf31731bb`),
 LV2 event queues, remaining PPU thread syscalls, the SPURS scheduling/wakeup
 path and remaining SPU instructions, most `cellSpurs`/other PRX/NID HLE
 libraries, remaining PPE/VMX instructions and doubleword atomics, and RSX

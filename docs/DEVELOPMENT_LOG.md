@@ -2165,3 +2165,53 @@ image.
   --locked -p tombox-launcher` passes, `cargo test --release --locked -p
   tombox-launcher` passes (11 tests), and `git diff --check` passes; temporary
   files deleted before the final reply.
+
+---
+
+## 2026-12-20 - Minimal cellSpurs cellSpursJobGuardReset
+
+### Changes
+
+- `ppc.rs`: added `hle_cell_spurs_job_guard_reset` and a dispatch arm for
+  `cellSpurs` NID `0x00af2519` after the Initialize arm. The low 32 bits of r3
+  are the job guard pointer (high bits ignored). Null returns
+  `CELL_SPURS_JOB_ERROR_NULL_POINTER` `0x80410a11` first; a pointer not
+  128-byte aligned returns `CELL_SPURS_JOB_ERROR_ALIGN` `0x80410a10`; then the
+  mapped 0x80-byte job guard is required (else loud `Error::Execution` naming
+  `cellSpursJobGuardReset` and the pointer). On success it copies the
+  big-endian u32 `ncount1` at +0x04 to `ncount0` at +0x00, leaves all other
+  guard bytes untouched and returns 0 in r3.
+- `imports.rs`: marks NID `0x00af2519` (`cellSpursJobGuardReset`) implemented
+  and promotes the next blocker `cellSpurs` NID `0xf31731bb` to
+  `pub const NID_CELL_SPURS_RUN_JOB_CHAIN: u32 = 0xf317_31bb`, named
+  `cellSpursRunJobChain` in `nid_name` by replacing the hardcoded name (named
+  only, no handler or dispatch arm).
+- Added three `exec::tests` tests:
+  `hle_cell_spurs_job_guard_reset_copies_ncount1_to_ncount0`,
+  `hle_cell_spurs_job_guard_reset_validates_order_and_state` and
+  `hle_cell_spurs_job_guard_reset_unmapped_pointer_fails_loudly`.
+- Real EBOOT: `ps3-run ... --max-steps 100000000` calls
+  `cellSpursJobGuardReset(0x4008c080)` at 70,639,533 instructions (stub
+  `0xe76d2c`, HLE PC `0x3f010220`, LR `0xa0a72c`; r3=`0x4008c080` job guard
+  pointer, r4=`0x4008c080`, r5=0, r6=0, r7=1, r8=4, r9=`0x7ffef950`, r10=5,
+  r11=5, r12=`0x3f000440`, r29=0); it succeeds, restoring `ncount0` from
+  `ncount1` and returning 0. Execution continues 680 instructions to
+  70,640,213 and stops loudly at `cellSpurs` NID `0xf31731bb`
+  (`cellSpursRunJobChain`, stub `0xe7710c`, HLE PC `0x3f01029c`, LR
+  `0xa0a6b0`; r3=`0x40087a00` job chain pointer, r4=`0x4008c800`, r5=0, r6=0,
+  r7=1, r8=4, r9=`0x10`, r10=5, r11=5, r12=`0x3f000538`, r29=`0x780`), exit 1.
+  Error text: `execution stopped at PC 0x3f01029c after 70640213 instruction(s):
+  unsupported: PRX import cellSpurs NID 0xf31731bb (cellSpursRunJobChain)
+  (stub 0xe7710c) is not implemented (HLE dispatch at PC 0x3f01029c)`.
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/GTA_IV_ANALYSIS.md`,
+  `docs/PS3_RESEARCH.md` (section 8u), `crates/tombox-ps3/src/boot.rs`
+  preflight wording and tests, `installer/notice.rtf`, `docs/DECISIONS.md`
+  (PS3-ADR-040) and `AI_README.md`.
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (246 unit tests,
+  4 integration tests), `cargo build --release --locked -p tombox-ps3 --bin
+  ps3-inspect --bin ps3-run --bin ps3-boot` passes, `cargo build --release
+  --locked -p tombox-launcher` passes, `cargo test --release --locked -p
+  tombox-launcher` passes (11 tests), and `git diff --check` exits 0 (only
+  LF/CRLF working-copy warnings); temporary files deleted before the final
+  reply.

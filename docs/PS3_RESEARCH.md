@@ -117,8 +117,8 @@ hypothesis to verify.
   stack). ELF entry `0x10e6e20` is a PS3 ELFv1 OPD descriptor `{u32 code =
   0x10230, u32 TOC = 0x113b270}`; the loader resolves it to PC `0x10230` and
   r2 `0x113b270`, binds the 15-library/194-import PRX table to HLE descriptors
-  and sets up process entry/PT_TLS.   `ps3-run --max-steps 100000000` reaches
-  70,639,533 instructions (including a 208 MiB `sys_memory_allocate`,
+  and sets up process entry/PT_TLS. `ps3-run --max-steps 100000000` reaches
+  70,640,213 instructions (including a 208 MiB `sys_memory_allocate`,
   VMX/AltiVec code, FP estimates, `sys_spu_initialize`, the `cellSpurs`
   job-chain/job-guard/taskset/event-flag/task set-up and one
   `cellSyncMutexInitialize` call); the launcher uses the 50,000,000 default
@@ -179,11 +179,16 @@ hypothesis to verify.
   notifyCount, r6=0 requestSpuCount, r7=1 autoReset, r8=4, r9=`0x7ffef950`,
   r10=5, r11=5, r12=`0x3f000498`, r29=0) succeeds: the 0x80-byte job guard at
   `0x4008c080` is cleared and filled and r3 returns 0. Execution continues 17
-  instructions to 70,639,533 and stops at the unimplemented `cellSpurs`
-  `cellSpursJobGuardReset` import (NID `0x00af2519`, stub `0xe76d2c`, HLE PC
-  `0x3f010220`, LR `0xa0a72c`; r3=`0x4008c080` job guard pointer,
-  r4=`0x4008c080`, r5=0, r6=0, r7=1, r8=4, r9=`0x7ffef950`, r10=5, r11=5,
-  r12=`0x3f000440`, r29=0).
+  instructions to 70,639,533, where `cellSpursJobGuardReset(0x4008c080)` (NID
+  `0x00af2519`, stub `0xe76d2c`, HLE PC `0x3f010220`, LR `0xa0a72c`;
+  r3=`0x4008c080` job guard pointer, r4=`0x4008c080`, r5=0, r6=0, r7=1, r8=4,
+  r9=`0x7ffef950`, r10=5, r11=5, r12=`0x3f000440`, r29=0) succeeds: the
+  0x80-byte job guard `ncount0` is restored from `ncount1` and r3 returns 0.
+  Execution continues 680 instructions to 70,640,213 and stops at the
+  unimplemented `cellSpurs` `cellSpursRunJobChain` import (NID `0xf31731bb`,
+  stub `0xe7710c`, HLE PC `0x3f01029c`, LR `0xa0a6b0`; r3=`0x40087a00` job
+  chain pointer, r4=`0x4008c800`, r5=0, r6=0, r7=1, r8=4, r9=`0x10`, r10=5,
+  r11=5, r12=`0x3f000538`, r29=`0x780`).
   The earlier VMX `lvx` stop at PC `0xa92244`, the 38-instruction unmapped
   read at `0x39800000` (unresolved `sysPrxForUser` `sys_initialize_tls` stub
   slot, see section 8), the `cellSpursEventFlagWait` stop, the
@@ -193,8 +198,9 @@ hypothesis to verify.
   `cellVideoOutGetResolution` stop, the
   `cellVideoOutGetResolutionAvailability` stop, the `cellGcmSetFlipMode` stop,
   the `cellGcmSetDisplayBuffer` stop, the `cellVideoOutConfigure` stop, the
-  `cellGcmAddressToOffset` stop and the `cellSpursJobGuardInitialize` stop are
-  resolved.
+  `cellGcmAddressToOffset` stop, the `cellSpursJobGuardInitialize` stop and
+  the `cellSpursJobGuardReset` stop are resolved (70,639,533 instructions now
+  continue to the `cellSpursRunJobChain` stop at 70,640,213).
 
 ## 4. PARAM.SFO
 
@@ -1577,6 +1583,61 @@ hypothesis to verify.
   (section 8t), `crates/tombox-ps3/src/boot.rs` preflight wording,
   `installer/notice.rtf` and `docs/DECISIONS.md` (PS3-ADR-039).
 
+## 8u. Minimal cellSpurs cellSpursJobGuardReset (2026-12-20)
+
+- `[DOC]` RPCS3 `cellSpurs.cpp` `error_code cellSpursJobGuardReset(vm::ptr<CellSpursJobGuard> jobGuard)`:
+  `CellSpursJobGuard` is `alignas(128)` and 0x80 bytes (`ncount0` is
+  `atomic_be_t<u32>` at +0x00, `ncount1` is `be_t<u32>` at +0x04). A null
+  `jobGuard` returns `CELL_SPURS_JOB_ERROR_NULL_POINTER` (`0x80410a11`); a
+  pointer not 128-byte aligned returns `CELL_SPURS_JOB_ERROR_ALIGN`
+  (`0x80410a10`); otherwise it sets `ncount0 = ncount1` (RPCS3 `vm::light_op`)
+  and returns `CELL_OK` (0). No other job-guard bytes are written.
+- `[IMP]` `ppc.rs` dispatch arm `(CELL_SPURS, NID_CELL_SPURS_JOB_GUARD_RESET)` ->
+  `hle_cell_spurs_job_guard_reset()`: the low 32 bits of r3 are `jobGuard`
+  (high bits ignored); null is checked first, then 128-byte alignment, then
+  the full mapped 0x80-byte range (`hle_range_mapped`), otherwise the call
+  fails loudly with `Error::Execution` (`HLE cellSpursJobGuardReset: job guard
+  at {job_guard:#x} is not mapped`); success copies the big-endian u32 at
+  +0x04 to +0x00 and sets r3=0.
+- `[IMP]` `imports.rs`: `NID_CELL_SPURS_RUN_JOB_CHAIN` (`0xf317_31bb`) is now a
+  named constant used by the NID-name table (`cellSpursRunJobChain`, no
+  handler/dispatch arm yet). It is the next blocker observed on the real
+  EBOOT.
+- `[TEST]` `exec.rs` adds `job_guard_reset_call_elf` and three tests:
+  `hle_cell_spurs_job_guard_reset_copies_ncount1_to_ncount0` (NID/name checks
+  for Reset and next blocker RunJobChain, high-bit masking, 64-bit r3 return,
+  pattern-filled guard proving only `ncount0` changes, canary preserved,
+  zero-copy case), `hle_cell_spurs_job_guard_reset_validates_order_and_state`
+  (null before alignment, high-bit zero treated as null, misaligned +4/+0x40
+  and unmapped misaligned pointer return ALIGN before mapping, errors leave
+  guard bytes unchanged, success), and
+  `hle_cell_spurs_job_guard_reset_unmapped_pointer_fails_loudly` (`0x3000_0000`
+  and `0xffff_ff80` fail loudly with `Error::Execution`; mapped guard
+  unchanged). 246 unit tests and 4 integration tests pass.
+- `[OBS]` Real EBOOT: `cellSpurs` `cellSpursJobGuardReset(0x4008c080)` at
+  70,639,533 instructions (NID `0x00af2519`, stub `0xe76d2c`, HLE PC
+  `0x3f010220`, LR `0xa0a72c`; r3=`0x4008c080` job guard pointer,
+  r4=`0x4008c080`, r5=0, r6=0, r7=1, r8=4, r9=`0x7ffef950`, r10=5, r11=5,
+  r12=`0x3f000440`, r29=0) succeeds: `ncount0` is restored from `ncount1` and
+  r3 returns 0. Execution continues 680 instructions to 70,640,213 and stops
+  loudly at `cellSpurs` NID `0xf31731bb` (`cellSpursRunJobChain`, stub
+  `0xe7710c`, HLE PC `0x3f01029c`, LR `0xa0a6b0`; r3=`0x40087a00` job chain
+  pointer, r4=`0x4008c800`, r5=0, r6=0, r7=1, r8=4, r9=`0x10`, r10=5, r11=5,
+  r12=`0x3f000538`, r29=`0x780`; exit 1). Error text: `execution stopped at PC
+  0x3f01029c after 70640213 instruction(s): unsupported: PRX import cellSpurs
+  NID 0xf31731bb (cellSpursRunJobChain) (stub 0xe7710c) is not implemented
+  (HLE dispatch at PC 0x3f01029c)`. This import is the next blocker.
+- `[DOC]` RPCS3 `cellSpursRunJobChain` research notes for the next task (not
+  implemented yet): null -> NULL_POINTER; unaligned -> ALIGN; `workloadId` at
+  +0x74 >= 32 -> INVAL; `jmVer` at +0x2d (u8) <= `CELL_SPURS_JOB_REVISION_1`
+  (1) -> `CELL_SPURS_JOB_ERROR_PERM` `0x80410a09`; otherwise reads `spurs` at
+  +0x78, sends a workload signal and wakes up.
+- Docs updated: `README.md`, `CLAUDE.md`, `AI_README.md`,
+  `docs/COMPATIBILITY.md`, `docs/ARCHITECTURE.md`,
+  `docs/TECHNICAL_DEBT.md`, `docs/GTA_IV_ANALYSIS.md`,
+  `docs/PS3_RESEARCH.md` (section 8u), `docs/DECISIONS.md` (PS3-ADR-040),
+  `docs/DEVELOPMENT_LOG.md`, `crates/tombox-ps3/src/boot.rs` preflight wording
+  and `installer/notice.rtf`.
 ## 9. References
 
 - psdevwiki: Certified File — https://www.psdevwiki.com/ps3/Certified_File

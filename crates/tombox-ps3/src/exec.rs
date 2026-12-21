@@ -199,7 +199,8 @@ mod tests {
         NID_CELL_SYNC_RWM_TRY_WRITE, NID_CELL_SYNC_RWM_WRITE, NID_CELL_SYSMODULE_IS_LOADED,
         NID_CELL_SPURS_EVENT_FLAG_INITIALIZE, NID_CELL_SPURS_EVENT_FLAG_SET,
         NID_CELL_SPURS_EVENT_FLAG_TRY_WAIT, NID_CELL_SPURS_EVENT_FLAG_WAIT,
-        NID_CELL_SPURS_JOB_GUARD_INITIALIZE,
+        NID_CELL_SPURS_JOB_GUARD_INITIALIZE, NID_CELL_SPURS_JOB_GUARD_RESET,
+        NID_CELL_SPURS_RUN_JOB_CHAIN,
         NID_CELL_SYSUTIL_REGISTER_CALLBACK, NID_CELL_SYSUTIL_VIDEO_OUT_GET_STATE,
         NID_CELL_SYSUTIL_VIDEO_OUT_GET_RESOLUTION,
         NID_CELL_SYSUTIL_VIDEO_OUT_GET_RESOLUTION_AVAILABILITY,
@@ -7417,6 +7418,146 @@ mod tests {
                 .unwrap(),
             7
         );
+    }
+
+    fn job_guard_reset_call_elf(job_guard: u64) -> Vec<u8> {
+        let mut code = Vec::new();
+        push_load_i64(&mut code, 3, job_guard as i64);
+        call_import(&mut code, 0);
+        load_imm(&mut code, 10, PRX_OUT_ADDR as u32);
+        code.push(std(3, 0, 10)); // save full 64-bit r3 return
+        exit_r3(&mut code);
+        prx_process_elf(&code, "cellSpurs", &[NID_CELL_SPURS_JOB_GUARD_RESET])
+    }
+
+    #[test]
+    fn hle_cell_spurs_job_guard_reset_copies_ncount1_to_ncount0() {
+        assert_eq!(
+            crate::imports::nid_name(
+                crate::imports::CELL_SPURS,
+                NID_CELL_SPURS_JOB_GUARD_RESET
+            ),
+            Some("cellSpursJobGuardReset")
+        );
+        assert_eq!(
+            crate::imports::nid_name(
+                crate::imports::CELL_SPURS,
+                NID_CELL_SPURS_RUN_JOB_CHAIN
+            ),
+            Some("cellSpursRunJobChain")
+        );
+        let guard = JOB_GUARD_ADDR as u32;
+        let canary = JOB_GUARD_ADDR + 0x80;
+        let mut code = Vec::new();
+        // High 32 bits are ignored; only the low 32 bits address the guard.
+        push_load_i64(
+            &mut code,
+            3,
+            ((0x7abc_def0u64 << 32) | u64::from(guard)) as i64,
+        );
+        call_import(&mut code, 0);
+        load_imm(&mut code, 10, PRX_OUT_ADDR as u32);
+        code.push(std(3, 0, 10)); // save full 64-bit r3 return
+        exit_r3(&mut code);
+        let elf = prx_process_elf(&code, "cellSpurs", &[NID_CELL_SPURS_JOB_GUARD_RESET]);
+        let run = |mut input: [u8; 0x80]| {
+            let (mut cpu, _) = load_executable(&elf).unwrap();
+            cpu.memory.write_bytes(JOB_GUARD_ADDR, &input).unwrap();
+            cpu.memory.write_bytes(canary, &[0xaa; 4]).unwrap();
+            cpu.run(3000).unwrap();
+            assert_eq!(cpu.lv2.exit_code, Some(0));
+            assert_eq!(cpu.memory.read_u64(PRX_OUT_ADDR).unwrap(), 0);
+            assert_eq!(cpu.memory.read_bytes(canary, 4).unwrap(), [0xaa; 4]);
+            let actual = cpu.memory.read_bytes(JOB_GUARD_ADDR, 0x80).unwrap();
+            let (ncount0, rest) = input.split_at_mut(0x04);
+            ncount0.copy_from_slice(&rest[..0x04]);
+            assert_eq!(actual, input);
+            actual
+        };
+
+        let mut input = [0u8; 0x80];
+        for (i, byte) in input.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(3).wrapping_add(0x11);
+        }
+        input[0x00..0x04].copy_from_slice(&0x5566_7788u32.to_be_bytes());
+        input[0x04..0x08].copy_from_slice(&0x1122_3344u32.to_be_bytes());
+        let actual = run(input);
+        assert_eq!(
+            &actual[0x00..0x04],
+            &0x1122_3344u32.to_be_bytes(),
+            "ncount0 is restored from ncount1"
+        );
+        assert_eq!(
+            &actual[0x04..0x08],
+            &0x1122_3344u32.to_be_bytes(),
+            "ncount1 is unchanged"
+        );
+
+        // A zero ncount1 is copied normally; only ncount0 changes.
+        input[0x00..0x04].copy_from_slice(&0x9999_aaaa_u32.to_be_bytes());
+        input[0x04..0x08].copy_from_slice(&0u32.to_be_bytes());
+        let actual = run(input);
+        assert_eq!(&actual[0x00..0x04], &0u32.to_be_bytes());
+    }
+
+    #[test]
+    fn hle_cell_spurs_job_guard_reset_validates_order_and_state() {
+        let run = |job_guard: u64| {
+            let elf = job_guard_reset_call_elf(job_guard);
+            let (mut cpu, _) = load_executable(&elf).unwrap();
+            let mut input = [0u8; 0x80];
+            for (i, byte) in input.iter_mut().enumerate() {
+                *byte = (i as u8).wrapping_mul(5).wrapping_add(0x23);
+            }
+            input[0x00..0x04].copy_from_slice(&0x5566_7788u32.to_be_bytes());
+            input[0x04..0x08].copy_from_slice(&0x1122_3344u32.to_be_bytes());
+            cpu.memory.write_bytes(JOB_GUARD_ADDR, &input).unwrap();
+            cpu.run(3000).unwrap();
+            (cpu.lv2.exit_code.unwrap(), cpu, input)
+        };
+        let guard = JOB_GUARD_ADDR as u64;
+        for (job_guard, expected) in [
+            (0, 0x8041_0a11u32),                        // null pointer
+            (0x1234_5678_0000_0000, 0x8041_0a11),       // high bits ignored -> null
+            (guard + 4, 0x8041_0a10),                   // misaligned pointer
+            (guard + 0x40, 0x8041_0a10),                // misaligned pointer
+            (0x3000_0004, 0x8041_0a10),                 // alignment before mapping
+            (guard, 0),                                 // success
+        ] {
+            let (exit, cpu, input) = run(job_guard);
+            assert_eq!(exit, expected as i32, "exit for guard={job_guard:#x}");
+            let mut expected_guard = input;
+            if expected == 0 {
+                expected_guard[0x00..0x04].copy_from_slice(&0x1122_3344u32.to_be_bytes());
+            }
+            assert_eq!(
+                cpu.memory.read_bytes(JOB_GUARD_ADDR, 0x80).unwrap(),
+                expected_guard,
+                "guard contents for guard={job_guard:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn hle_cell_spurs_job_guard_reset_unmapped_pointer_fails_loudly() {
+        for job_guard in [0x3000_0000u64, 0xffff_ff80] {
+            let elf = job_guard_reset_call_elf(job_guard);
+            let (mut cpu, _) = load_executable(&elf).unwrap();
+            let input = [0x5a; 0x80];
+            cpu.memory.write_bytes(JOB_GUARD_ADDR, &input).unwrap();
+            let err = cpu.run(3000).unwrap_err();
+            assert!(matches!(err, Error::Execution(_)), "{err}");
+            let msg = err.to_string();
+            assert!(msg.contains("cellSpursJobGuardReset"), "{msg}");
+            assert!(
+                msg.contains(&format!("job guard at {job_guard:#x} is not mapped")),
+                "{msg}"
+            );
+            assert_eq!(
+                cpu.memory.read_bytes(JOB_GUARD_ADDR, 0x80).unwrap(),
+                input
+            );
+        }
     }
 
     #[test]
