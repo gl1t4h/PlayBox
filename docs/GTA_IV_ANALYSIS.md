@@ -422,15 +422,30 @@ r3=`0x4008c080` job guard pointer, r4=`0x4008c080`, r5=0, r6=0, r7=1, r8=4,
 r9=`0x7ffef950`, r10=5, r11=5, r12=`0x3f000440`, r29=0) succeeds: the
 128-byte-aligned 0x80-byte job guard is mapped, `ncount0` at +0x00 is restored
 from `ncount1` at +0x04, all other guard bytes are left untouched, and r3
-returns 0. Execution continues 680 instructions to 70,640,213 and stops loudly
-at the unimplemented `cellSpurs` `cellSpursRunJobChain` import (NID
-`0xf31731bb`, stub `0xe7710c`, HLE PC `0x3f01029c`, LR `0xa0a6b0`;
-r3=`0x40087a00` job chain pointer, r4=`0x4008c800`, r5=0, r6=0, r7=1, r8=4,
-r9=`0x10`, r10=5, r11=5, r12=`0x3f000538`, r29=`0x780`):
+returns 0. Execution continues 680 instructions from 70,639,533 to
+70,640,213, where `cellSpursRunJobChain(0x40087a00)` (NID `0xf31731bb`, stub
+`0xe7710c`, HLE PC `0x3f01029c`, LR `0xa0a6b0`; r3=`0x40087a00` job chain
+pointer, r4=`0x4008c800`, r5=0, r6=0, r7=1, r8=4, r9=`0x10`, r10=5, r11=5,
+r12=`0x3f000538`, r29=`0x780`) succeeds: `jmVer=2` at +0x2d and `workloadId=6`
+at +0x74 are valid, the big-endian spurs pointer at +0x78 is `0x1939b80`, the
+model's `CellSpurs` at `0x1939b80` has `flags1=0`, `wklEnabled=0xffff`,
+`exception=0`, `handlerWaiting=0` and `wklState1[6]=0`, so
+`cellSpursSendWorkloadSignal` sets no signal bit, `cellSpursWakeUp` sets
+`handlerDirty=1` and returns 0 at 70,640,214 instructions. Execution continues
+199,740 instructions to 70,839,954 and stops loudly at PC `0x6fa398` (`std
+r7,0(r6)`, word `0xf8e60000`, LR `0xa20174`; r6=`0xc0f08080` store address,
+r7=`0x81e9c00000000`, r3=`0xc0b08080`, r13=`0xe007000`, r30=`0x10e6950`,
+r31=`0x7ffe75e0`) with:
 
 ```
-execution stopped at PC 0x3f01029c after 70640213 instruction(s): unsupported: PRX import cellSpurs NID 0xf31731bb (cellSpursRunJobChain) (stub 0xe7710c) is not implemented (HLE dispatch at PC 0x3f01029c)
+execution stopped at PC 0x6fa398 after 70839954 instruction(s): execution error: unmapped memory write at 0xc0f08080
 ```
+
+The address `0xc0f08080` = `0xc0000000 + 0x00f08080` is RSX local-memory
+offset `0xf08080`, inside the recorded local size `0x0f200000` but beyond the
+`0x301000` bytes that `cellGcmInit2_xB70B4AD3` mapped at `0xC0000000` (its
+full local size would exceed the modeled 256 MiB memory limit). This is not a
+missing import.
 
 Still not handled: most `sys_fs`/filesystem imports, the remaining `cellGcmSys`
 path, and `cellSysutilCheckCallback`/callback delivery (only `cellFsStat`,
@@ -449,8 +464,10 @@ control-register address return, `cellGcmGetLabelAddress` label-slot return,
 `cellGcmSetDisplayBuffer` display-buffer slot/count recording,
 `cellGcmAddressToOffset` local/EA-to-IO offset translation and
 `cellSpursJobGuardInitialize` /`cellSpursJobGuardReset` job-guard
-validation/initialization/reset are implemented; next is
-`cellSpursRunJobChain`), LV2
+validation/initialization/reset and `cellSpursRunJobChain` job-chain
+run/wakeup (no workload state is registered, so no signal bit is set) are
+implemented; next is RSX local-memory mapping beyond the mapped command
+buffer (non-import)), LV2
 event
 queues, remaining
 PPU thread syscalls (join/detach/yield) and mutex/cond/rwlock, the full SPURS
@@ -572,7 +589,8 @@ copy, `cellGcmGetControlRegister` control-register address return,
 requested-vsync boolean recording, `cellGcmSetDisplayBuffer` display-buffer
 slot/count recording, `cellGcmAddressToOffset` local/EA-to-IO offset
 translation, `cellSpursJobGuardInitialize` job-guard
-validation/initialization, `cellSpursJobGuardReset` job-guard reset and
+validation/initialization, `cellSpursJobGuardReset` job-guard reset,
+`cellSpursRunJobChain` job-chain validation/wakeup and
 `cellVideoOutConfigure` config validation/recording),
 and in the current run `cellSysutil` `cellVideoOutGetResolutionAvailability`
 returns 1 at 70,487,443 instructions, `cellGcmSys` `cellGcmSetFlipMode(2)`
@@ -582,8 +600,11 @@ records `requested_vsync=true` at 70,487,535 instructions, `cellGcmSys`
 `cellGcmAddressToOffset` succeeds at 70,575,982 instructions,
 `cellSpursJobGuardInitialize` succeeds at 70,639,516 instructions,
 `cellSpursJobGuardReset` succeeds at 70,639,533 instructions (restores
-`ncount0` from `ncount1` and returns 0), and execution stops at `cellSpurs`
-`cellSpursRunJobChain` after 70,640,213 instructions as described above.
+`ncount0` from `ncount1` and returns 0), `cellSpursRunJobChain(0x40087a00)`
+succeeds at 70,640,213 instructions (validates the job chain and SPURS
+pointer, sets `handlerDirty=1` and returns 0 at 70,640,214; no workload
+signal bit), and execution stops at PC `0x6fa398` after 70,839,954
+instructions with `unmapped memory write at 0xc0f08080` as described above.
 
 Without a disc key (exit 1):
 
@@ -667,8 +688,9 @@ exit 1
 
 The launcher uses the 50,000,000-instruction default limit and stops at
 `RunLimitReached { steps: 50000000 }` (PC `0x988c04`, exit 1). The
-70,640,213-instruction stop at `cellSpurs` `cellSpursRunJobChain` is observed
-with `ps3-run --max-steps 100000000` (transcript above).
+70,839,954-instruction stop (PC `0x6fa398`, `unmapped memory write at
+0xc0f08080`) is observed with `ps3-run --max-steps 100000000` (transcript
+above).
 
 ## Conclusion
 
@@ -689,7 +711,7 @@ with `ps3-run --max-steps 100000000` (transcript above).
    descriptors. `ps3-boot --dkey` passes preflight (exit 0). With the
    `cellSpurs` set-up HLE, the `cellSync` family, the PS3-sized LV2 user heap,
    VMX/AltiVec code, FP estimates and `sys_spu_initialize`,
-   `ps3-run --max-steps 100000000` then reaches 70,640,213 real instructions
+   `ps3-run --max-steps 100000000` then reaches 70,839,954 real instructions
    (including `cellSyncMutexInitialize`,
    job-chain and taskset creation, `cellSpursCreateTask` and the first worker
    PPU thread). The SPU task runs on the SPU interpreter, sets event flag
@@ -722,12 +744,17 @@ with `ps3-run --max-steps 100000000` (transcript above).
    `cellSpursJobGuardInitialize` succeeds at 70,639,516 instructions
    (clears/fills the 0x80-byte job guard and returns 0),
    `cellSpursJobGuardReset` succeeds at 70,639,533 instructions (restores
-   `ncount0` from `ncount1` and returns 0), and execution stops loudly after
-   70,640,213 instructions at `cellSpurs` `cellSpursRunJobChain` (NID
-   `0xf31731bb`), so the rest of the game has not run. The launcher's default
+   `ncount0` from `ncount1` and returns 0), `cellSpursRunJobChain(0x40087a00)`
+   succeeds at 70,640,213 instructions (validates the job chain and SPURS
+   pointer, sets `handlerDirty=1` and returns 0 at 70,640,214; no workload
+   signal state is registered, so no signal bit is set), and execution stops
+   loudly after 70,839,954 instructions at PC `0x6fa398` (`std r7,0(r6)`) with
+   `unmapped memory write at 0xc0f08080`: RSX local memory beyond the mapped
+   `0x301000`-byte command buffer at `0xC0000000` is not mapped (not a missing
+   import), so the rest of the game has not run. The launcher's default
    50,000,000-instruction limit stops with
-   `RunLimitReached { steps: 50000000 }` at PC `0x988c04` before that import;
-   the 70,640,213-instruction stop is observed with `ps3-run --max-steps
+   `RunLimitReached { steps: 50000000 }` at PC `0x988c04` before that blocker;
+   the 70,839,954-instruction stop is observed with `ps3-run --max-steps
    100000000`. No shader blob inside
    the packages is extracted or scanned yet either.
 3. Even with a decrypted image, the PS3 port has only an SPU interpreter subset

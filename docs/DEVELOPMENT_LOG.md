@@ -2215,3 +2215,70 @@ image.
   tombox-launcher` passes (11 tests), and `git diff --check` exits 0 (only
   LF/CRLF working-copy warnings); temporary files deleted before the final
   reply.
+
+---
+
+## 2026-12-20 - Minimal cellSpurs cellSpursRunJobChain
+
+### Changes
+
+- `ppc.rs`: added `hle_cell_spurs_run_job_chain` and a dispatch arm for
+  `cellSpurs` NID `0xf31731bb` after the JobGuardReset arm, plus error
+  constants (`CELL_SPURS_JOB_ERROR_PERM/STAT`,
+  `CELL_SPURS_POLICY_MODULE_ERROR_ALIGN/NULL_POINTER`), `CELL_SPURS_JOB_REVISION_1`,
+  `CELL_SPURS_WKL_STATE_RUNNABLE`, signal/state/exception offsets. The low 32
+  bits of r3 are the job chain pointer (high bits ignored). Validation follows
+  RPCS3 order: null -> `CELL_SPURS_JOB_ERROR_NULL_POINTER` `0x80410a11`;
+  not 128-byte aligned -> `CELL_SPURS_JOB_ERROR_ALIGN` `0x80410a10`; the
+  mapped 0x110-byte job chain is required (else loud `Error::Execution` naming
+  the call and pointer); `workloadId` at +0x74 >= 32 ->
+  `CELL_SPURS_JOB_ERROR_INVAL` `0x80410a02`; `jmVer` at +0x2d <= 1 ->
+  `CELL_SPURS_JOB_ERROR_PERM` `0x80410a09`. It reads the big-endian u64
+  `spurs` pointer at +0x78 (low 32 bits used): null or misaligned returns the
+  WakeUp policy error `0x80410811`/`0x80410810` unchanged without
+  dereferencing; an aligned pointer requires the mapped prefix through +0xd70
+  (else loud `Error::Execution`). The ignored `SendWorkloadSignal` result is
+  modeled by setting bit `0x8000 >> (wid % 16)` in `wklSignal1` (+0x70) or
+  `wklSignal2` (+0x78) only for a valid workload (`flags1` +0x74 /
+  `SF1_32_WORKLOADS`, `wklEnabled` +0xb0, clear exception +0xd6c and state
+  RUNNABLE=2 in `wklState1`/`wklState2` +0x80/+0xd0). `WakeUp` returns
+  `CELL_SPURS_JOB_ERROR_STAT` `0x80410a0f` on a nonzero exception, otherwise
+  sets `handlerDirty` (+0xd64) = 1 and returns 0. No handler thread exists, so
+  `handlerWaiting` is left untouched.
+- `imports.rs`: marks NID `0xf31731bb` (`cellSpursRunJobChain`) implemented;
+  no new NID was added because the next stop is not an import.
+- Added three `exec::tests` tests:
+  `hle_cell_spurs_run_job_chain_signals_workload_and_marks_handler_dirty`,
+  `hle_cell_spurs_run_job_chain_validates_order_and_state` and
+  `hle_cell_spurs_run_job_chain_unmapped_pointers_fail_loudly`.
+- Real EBOOT: after `cellSpursJobGuardReset` succeeds at 70,639,533
+  instructions, execution continues 680 instructions and calls
+  `cellSpursRunJobChain(0x40087a00)` at 70,640,213 instructions (stub
+  `0xe7710c`, HLE PC `0x3f01029c`, LR `0xa0a6b0`; r3=`0x40087a00` job chain
+  pointer, r4=`0x4008c800`, r5=0, r6=0, r7=1, r8=4, r9=`0x10`, r10=5, r11=5,
+  r12=`0x3f000538`, r29=`0x780`). The job chain has `jmVer=2`, `workloadId=6`
+  and spurs pointer `0x1939b80`; the modeled SPURS has `flags1=0`,
+  `wklEnabled=0xffff`, `exception=0`, `handlerWaiting=0`, `wklState1[6]=0`.
+  The call succeeds: `handlerDirty=1` and r3=0 at 70,640,214 instructions; no
+  workload signal bit is set because the state model registers no workload
+  state. Execution continues 199,740 instructions and stops at 70,839,954
+  instructions with `Error::Execution("unmapped memory write at
+  0xc0f08080")`, exit 1 (PC `0x6fa398`, LR `0xa20174`, instruction word
+  `0xf8e60000` = `std r7,0(r6)`, r6=`0xc0f08080`, r7=`0x81e9c00000000`).
+  A probe traced the address to `add r0,r0,r9` at PC `0x95f514`
+  (`r0=0xc0000000`, `r9=0xf08080`): local offset `0xf08080` is inside the
+  recorded local size `0x0F200000` but beyond the `0x301000` bytes mapped by
+  `cellGcmInit2_xB70B4AD3` at `0xC0000000`; mapping the full local size would
+  exceed the modeled 256 MiB memory limit. This next blocker is non-import.
+- Docs updated: `README.md`, `CLAUDE.md`, `AI_README.md`,
+  `docs/COMPATIBILITY.md`, `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`,
+  `docs/GTA_IV_ANALYSIS.md`, `docs/PS3_RESEARCH.md` (section 8v),
+  `crates/tombox-ps3/src/boot.rs` preflight wording, `installer/notice.rtf` and
+  `docs/DECISIONS.md` (PS3-ADR-041).
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (249 unit tests,
+  4 integration tests), `cargo build --release --locked -p tombox-ps3 --bin
+  ps3-inspect --bin ps3-run --bin ps3-boot` passes, `cargo build --release
+  --locked -p tombox-launcher` passes, `cargo test --release --locked -p
+  tombox-launcher` passes (11 tests), and `git diff --check` exits 0 (only
+  LF/CRLF working-copy warnings); temporary files deleted before the final
+  reply.

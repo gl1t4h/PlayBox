@@ -7560,6 +7560,328 @@ mod tests {
         }
     }
 
+    const RUN_JOB_CHAIN_ADDR: u64 = 0x11800;
+    const RUN_JOB_CHAIN_SPURS_ADDR: u64 = 0x4008_c800;
+
+    fn run_job_chain_call_elf(job_chain: u64) -> Vec<u8> {
+        let mut code = Vec::new();
+        push_load_i64(&mut code, 3, job_chain as i64);
+        call_import(&mut code, 0);
+        load_imm(&mut code, 10, PRX_OUT_ADDR as u32);
+        code.push(std(3, 0, 10)); // save full 64-bit r3 return
+        exit_r3(&mut code);
+        prx_process_elf(&code, "cellSpurs", &[NID_CELL_SPURS_RUN_JOB_CHAIN])
+    }
+
+    fn seed_run_job_chain(cpu: &mut Ppc64, workload_id: u32, jm_ver: u8, spurs: u64) {
+        cpu.memory
+            .write_u8(RUN_JOB_CHAIN_ADDR + 0x2d, jm_ver)
+            .unwrap();
+        cpu.memory
+            .write_u32(RUN_JOB_CHAIN_ADDR + 0x74, workload_id)
+            .unwrap();
+        cpu.memory
+            .write_u64(RUN_JOB_CHAIN_ADDR + 0x78, spurs)
+            .unwrap();
+    }
+
+    #[test]
+    fn hle_cell_spurs_run_job_chain_signals_workload_and_marks_handler_dirty() {
+        assert_eq!(
+            crate::imports::nid_name(
+                crate::imports::CELL_SPURS,
+                NID_CELL_SPURS_RUN_JOB_CHAIN
+            ),
+            Some("cellSpursRunJobChain")
+        );
+        let chain = RUN_JOB_CHAIN_ADDR;
+        let spurs = RUN_JOB_CHAIN_SPURS_ADDR;
+        // High 32 bits of r3 are ignored; only the low 32 bits address the
+        // job chain.
+        let elf = run_job_chain_call_elf((0x7abc_def0u64 << 32) | chain);
+        let (mut cpu, _) = load_executable(&elf).unwrap();
+        cpu.memory.map_zero(spurs, 0x1000).unwrap();
+        // The 64-bit spurs field keeps only the low 32-bit guest address.
+        seed_run_job_chain(&mut cpu, 0, 2, (0xfeed_faceu64 << 32) | spurs);
+        let chain_before = cpu.memory.read_bytes(chain, 0x110).unwrap();
+        // wid 0: SPURS1 flags, wklEnabled bit 31, state1[0]=RUNNABLE,
+        // exception clear; signal1 keeps its other bits.
+        cpu.memory.write_u8(spurs + 0x74, 0).unwrap();
+        cpu.memory.write_u16(spurs + 0x70, 0x00ff).unwrap();
+        cpu.memory.write_u32(spurs + 0xb0, 0x8000_0000).unwrap();
+        cpu.memory.write_u8(spurs + 0x80, 2).unwrap();
+        cpu.memory.write_u32(spurs + 0xd6c, 0).unwrap();
+        cpu.memory.write_u8(spurs + 0xd64, 0).unwrap();
+        cpu.memory.write_u8(spurs + 0xd65, 1).unwrap();
+        cpu.run(3000).unwrap();
+        assert_eq!(cpu.lv2.exit_code, Some(0));
+        assert_eq!(cpu.memory.read_u64(PRX_OUT_ADDR).unwrap(), 0);
+        assert_eq!(cpu.memory.read_u16(spurs + 0x70).unwrap(), 0x80ff);
+        assert_eq!(cpu.memory.read_u16(spurs + 0x78).unwrap(), 0);
+        assert_eq!(cpu.memory.read_u8(spurs + 0xd64).unwrap(), 1);
+        // No handler thread is modelled or signalled; handlerWaiting stays put.
+        assert_eq!(cpu.memory.read_u8(spurs + 0xd65).unwrap(), 1);
+        assert_eq!(cpu.memory.read_u32(spurs + 0xd6c).unwrap(), 0);
+        assert_eq!(cpu.memory.read_bytes(chain, 0x110).unwrap(), chain_before);
+
+        // wid 19 in SPURS2 mode sets bit 3 of wklSignal2 and leaves
+        // wklSignal1 alone.
+        let elf = run_job_chain_call_elf(chain);
+        let (mut cpu, _) = load_executable(&elf).unwrap();
+        cpu.memory.map_zero(spurs, 0x1000).unwrap();
+        seed_run_job_chain(&mut cpu, 19, 3, spurs);
+        cpu.memory.write_u8(spurs + 0x74, 0xc0).unwrap();
+        cpu.memory.write_u16(spurs + 0x70, 0x1234).unwrap();
+        cpu.memory.write_u16(spurs + 0x78, 0x0001).unwrap();
+        cpu.memory.write_u32(spurs + 0xb0, 0x8000_0000 >> 19).unwrap();
+        cpu.memory.write_u8(spurs + 0xd0 + 3, 2).unwrap();
+        cpu.memory.write_u32(spurs + 0xd6c, 0).unwrap();
+        cpu.memory.write_u8(spurs + 0xd64, 0).unwrap();
+        cpu.run(3000).unwrap();
+        assert_eq!(cpu.lv2.exit_code, Some(0));
+        assert_eq!(cpu.memory.read_u64(PRX_OUT_ADDR).unwrap(), 0);
+        assert_eq!(cpu.memory.read_u16(spurs + 0x78).unwrap(), 0x1001);
+        assert_eq!(cpu.memory.read_u16(spurs + 0x70).unwrap(), 0x1234);
+        assert_eq!(cpu.memory.read_u8(spurs + 0xd64).unwrap(), 1);
+    }
+
+    #[test]
+    fn hle_cell_spurs_run_job_chain_validates_order_and_state() {
+        let chain = RUN_JOB_CHAIN_ADDR;
+        let spurs = RUN_JOB_CHAIN_SPURS_ADDR;
+        // Job chain pointer and field validation order.
+        for (job_chain, workload_id, jm_ver, expected) in [
+            (0u64, 0u32, 2u8, 0x8041_0a11u32), // null job chain
+            (0x1234_5678_0000_0000, 0, 2, 0x8041_0a11), // high bits ignored
+            (chain + 4, 0, 2, 0x8041_0a10),     // misaligned job chain
+            (0x3000_0004, 0, 2, 0x8041_0a10),   // alignment before mapping
+            (chain, 32, 2, 0x8041_0a02),        // workloadId >= 32
+            (chain, 0xffff_ffff, 2, 0x8041_0a02),
+            (chain, 32, 1, 0x8041_0a02),        // workloadId before jmVer
+            (chain, 31, 1, 0x8041_0a09),        // jmVer <= 1 -> PERM
+            (chain, 31, 0, 0x8041_0a09),
+            (chain, 31, 2, 0), // wid 31 without SPURS2 flags still wakes up
+        ] {
+            let elf = run_job_chain_call_elf(job_chain);
+            let (mut cpu, _) = load_executable(&elf).unwrap();
+            cpu.memory.map_zero(spurs, 0x1000).unwrap();
+            seed_run_job_chain(&mut cpu, workload_id, jm_ver, spurs);
+            let spurs_before = cpu.memory.read_bytes(spurs, 0x1000).unwrap();
+            cpu.run(3000).unwrap();
+            assert_eq!(
+                cpu.lv2.exit_code,
+                Some(expected as i32),
+                "exit for chain={job_chain:#x} workload={workload_id} jmVer={jm_ver}"
+            );
+            assert_eq!(
+                cpu.memory.read_u64(PRX_OUT_ADDR).unwrap(),
+                u64::from(expected)
+            );
+            if expected == 0 {
+                assert_eq!(cpu.memory.read_u8(spurs + 0xd64).unwrap(), 1);
+            } else {
+                assert_eq!(
+                    cpu.memory.read_bytes(spurs, 0x1000).unwrap(),
+                    spurs_before,
+                    "chain errors leave spurs untouched"
+                );
+            }
+        }
+
+        // workloadId and jmVer are validated before the spurs pointer is
+        // dereferenced, so an unmapped spurs pointer does not fail loudly.
+        for (workload_id, jm_ver, expected) in [
+            (32u32, 2u8, 0x8041_0a02u32),
+            (0, 1, 0x8041_0a09),
+        ] {
+            let elf = run_job_chain_call_elf(chain);
+            let (mut cpu, _) = load_executable(&elf).unwrap();
+            seed_run_job_chain(&mut cpu, workload_id, jm_ver, 0x3000_0000);
+            cpu.run(3000).unwrap();
+            assert_eq!(cpu.lv2.exit_code, Some(expected as i32));
+        }
+
+        // Null or misaligned spurs pointers return the WakeUp policy error
+        // unchanged and are never dereferenced.
+        for (spurs_pointer, expected) in [
+            (0u64, 0x8041_0811u32),
+            (0x1234_5678_0000_0000, 0x8041_0811),
+            (4, 0x8041_0810),
+            (0x1234_5678_0000_0004, 0x8041_0810),
+            (0x3000_0004, 0x8041_0810),
+        ] {
+            let elf = run_job_chain_call_elf(chain);
+            let (mut cpu, _) = load_executable(&elf).unwrap();
+            seed_run_job_chain(&mut cpu, 0, 2, spurs_pointer);
+            cpu.run(3000).unwrap();
+            assert_eq!(
+                cpu.lv2.exit_code,
+                Some(expected as i32),
+                "exit for spurs={spurs_pointer:#x}"
+            );
+            assert_eq!(
+                cpu.memory.read_u64(PRX_OUT_ADDR).unwrap(),
+                u64::from(expected)
+            );
+        }
+
+        let run_spurs = |workload_id: u32, setup: &dyn Fn(&mut Memory)| {
+            let elf = run_job_chain_call_elf(chain);
+            let (mut cpu, _) = load_executable(&elf).unwrap();
+            cpu.memory.map_zero(spurs, 0x1000).unwrap();
+            seed_run_job_chain(&mut cpu, workload_id, 2, spurs);
+            setup(&mut cpu.memory);
+            cpu.run(3000).unwrap();
+            (cpu.lv2.exit_code.unwrap(), cpu)
+        };
+
+        // wid 19 without SF1_32_WORKLOADS: SendWorkloadSignal returns INVAL
+        // (ignored), no signal bit is set, and WakeUp still sets handlerDirty.
+        let (exit, cpu) = run_spurs(19, &|mem: &mut Memory| {
+            mem.write_u8(spurs + 0x74, 0).unwrap();
+            mem.write_u16(spurs + 0x78, 0x0001).unwrap();
+            mem.write_u32(spurs + 0xb0, 0x8000_0000 >> 19).unwrap();
+            mem.write_u8(spurs + 0xd0 + 3, 2).unwrap();
+            mem.write_u32(spurs + 0xd6c, 0).unwrap();
+        });
+        assert_eq!(exit, 0);
+        assert_eq!(cpu.memory.read_u16(spurs + 0x78).unwrap(), 0x0001);
+        assert_eq!(cpu.memory.read_u8(spurs + 0xd64).unwrap(), 1);
+
+        // wid 5 with its wklEnabled bit clear: SendWorkloadSignal returns SRCH
+        // (ignored); WakeUp still sets handlerDirty.
+        let (exit, cpu) = run_spurs(5, &|mem: &mut Memory| {
+            mem.write_u16(spurs + 0x70, 0x8003).unwrap();
+            mem.write_u8(spurs + 0x80 + 5, 2).unwrap();
+            mem.write_u32(spurs + 0xb0, 0).unwrap();
+        });
+        assert_eq!(exit, 0);
+        assert_eq!(cpu.memory.read_u16(spurs + 0x70).unwrap(), 0x8003);
+        assert_eq!(cpu.memory.read_u8(spurs + 0xd64).unwrap(), 1);
+
+        // wid 5 enabled but not RUNNABLE (state 1): no signal, WakeUp succeeds.
+        let (exit, cpu) = run_spurs(5, &|mem: &mut Memory| {
+            mem.write_u16(spurs + 0x70, 0x0003).unwrap();
+            mem.write_u8(spurs + 0x80 + 5, 1).unwrap();
+            mem.write_u32(spurs + 0xb0, 0x0400_0000).unwrap();
+        });
+        assert_eq!(exit, 0);
+        assert_eq!(cpu.memory.read_u16(spurs + 0x70).unwrap(), 0x0003);
+        assert_eq!(cpu.memory.read_u8(spurs + 0xd64).unwrap(), 1);
+
+        // wid 5 enabled and RUNNABLE: sets bit 5 of wklSignal1.
+        let (exit, cpu) = run_spurs(5, &|mem: &mut Memory| {
+            mem.write_u16(spurs + 0x70, 0x0003).unwrap();
+            mem.write_u8(spurs + 0x80 + 5, 2).unwrap();
+            mem.write_u32(spurs + 0xb0, 0x0400_0000).unwrap();
+        });
+        assert_eq!(exit, 0);
+        assert_eq!(cpu.memory.read_u16(spurs + 0x70).unwrap(), 0x0403);
+        assert_eq!(cpu.memory.read_u8(spurs + 0xd64).unwrap(), 1);
+
+        // Last SPURS1 workload (wid 15) uses wklState1[15] and bit 0 of
+        // wklSignal1.
+        let (exit, cpu) = run_spurs(15, &|mem: &mut Memory| {
+            mem.write_u16(spurs + 0x70, 0x8000).unwrap();
+            mem.write_u8(spurs + 0x80 + 15, 2).unwrap();
+            mem.write_u32(spurs + 0xb0, 0x0001_0000).unwrap();
+        });
+        assert_eq!(exit, 0);
+        assert_eq!(cpu.memory.read_u16(spurs + 0x70).unwrap(), 0x8001);
+
+        // First SPURS2 workload (wid 16) uses wklState2[0] and bit 0 of
+        // wklSignal2.
+        let (exit, cpu) = run_spurs(16, &|mem: &mut Memory| {
+            mem.write_u8(spurs + 0x74, 0x40).unwrap();
+            mem.write_u16(spurs + 0x78, 0x0001).unwrap();
+            mem.write_u8(spurs + 0xd0, 2).unwrap();
+            mem.write_u32(spurs + 0xb0, 0x0000_8000).unwrap();
+        });
+        assert_eq!(exit, 0);
+        assert_eq!(cpu.memory.read_u16(spurs + 0x78).unwrap(), 0x8001);
+
+        // Nonzero exception: no signal, WakeUp returns POLICY STAT mapped to
+        // CELL_SPURS_JOB_ERROR_STAT, and handlerDirty is not changed.
+        let (exit, cpu) = run_spurs(0, &|mem: &mut Memory| {
+            mem.write_u16(spurs + 0x70, 0x00ff).unwrap();
+            mem.write_u8(spurs + 0x80, 2).unwrap();
+            mem.write_u32(spurs + 0xb0, 0x8000_0000).unwrap();
+            mem.write_u32(spurs + 0xd6c, 1).unwrap();
+            mem.write_u8(spurs + 0xd64, 0).unwrap();
+        });
+        assert_eq!(exit, 0x8041_0a0fu32 as i32);
+        assert_eq!(cpu.memory.read_u64(PRX_OUT_ADDR).unwrap(), 0x8041_0a0f);
+        assert_eq!(cpu.memory.read_u16(spurs + 0x70).unwrap(), 0x00ff);
+        assert_eq!(cpu.memory.read_u8(spurs + 0xd64).unwrap(), 0);
+        assert_eq!(cpu.memory.read_u32(spurs + 0xd6c).unwrap(), 1);
+    }
+
+    #[test]
+    fn hle_cell_spurs_run_job_chain_unmapped_pointers_fail_loudly() {
+        let chain = RUN_JOB_CHAIN_ADDR;
+        let spurs = RUN_JOB_CHAIN_SPURS_ADDR;
+
+        // Unmapped job chain fails loudly before touching mapped spurs.
+        let elf = run_job_chain_call_elf(0x3000_0000);
+        let (mut cpu, _) = load_executable(&elf).unwrap();
+        cpu.memory.map_zero(spurs, 0x1000).unwrap();
+        cpu.memory.write_bytes(spurs, &[0x5a; 0x100]).unwrap();
+        let err = cpu.run(3000).unwrap_err();
+        assert!(matches!(err, Error::Execution(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("cellSpursRunJobChain"), "{msg}");
+        assert!(
+            msg.contains("job chain at 0x30000000 is not mapped"),
+            "{msg}"
+        );
+        assert_eq!(cpu.memory.read_bytes(spurs, 0x100).unwrap(), [0x5a; 0x100]);
+
+        // An aligned job chain crossing the end of the mapped page fails
+        // loudly as a partially mapped job chain.
+        let elf = run_job_chain_call_elf(0x11f00);
+        let (mut cpu, _) = load_executable(&elf).unwrap();
+        let err = cpu.run(3000).unwrap_err();
+        assert!(matches!(err, Error::Execution(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("cellSpursRunJobChain"), "{msg}");
+        assert!(
+            msg.contains("job chain at 0x11f00 is not mapped"),
+            "{msg}"
+        );
+
+        // Mapped job chain with an unmapped spurs pointer fails loudly and
+        // leaves the job chain unchanged.
+        let elf = run_job_chain_call_elf(chain);
+        let (mut cpu, _) = load_executable(&elf).unwrap();
+        seed_run_job_chain(&mut cpu, 0, 2, 0x3000_0000);
+        let chain_before = cpu.memory.read_bytes(chain, 0x110).unwrap();
+        let err = cpu.run(3000).unwrap_err();
+        assert!(matches!(err, Error::Execution(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("cellSpursRunJobChain"), "{msg}");
+        assert!(msg.contains("spurs at 0x30000000 is not mapped"), "{msg}");
+        assert_eq!(
+            cpu.memory.read_bytes(chain, 0x110).unwrap(),
+            chain_before
+        );
+
+        // A mapped spurs prefix that ends before the exception word at +0xd6c
+        // fails loudly without partial writes.
+        let elf = run_job_chain_call_elf(chain);
+        let (mut cpu, _) = load_executable(&elf).unwrap();
+        seed_run_job_chain(&mut cpu, 0, 2, 0x11e00);
+        cpu.memory.write_bytes(0x11e00, &[0x5a; 0x200]).unwrap();
+        let err = cpu.run(3000).unwrap_err();
+        assert!(matches!(err, Error::Execution(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("cellSpursRunJobChain"), "{msg}");
+        assert!(msg.contains("spurs at 0x11e00 is not mapped"), "{msg}");
+        assert_eq!(
+            cpu.memory.read_bytes(0x11e00, 0x200).unwrap(),
+            [0x5a; 0x200]
+        );
+    }
+
     #[test]
     fn rejects_non_executable_eboot() {
         let iso = boot_disc(b"not an executable at all");

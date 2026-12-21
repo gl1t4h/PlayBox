@@ -298,8 +298,12 @@ const CELL_SPURS_CORE_ERROR_ALIGN: u32 = 0x8041_0710;
 const CELL_SPURS_CORE_ERROR_NULL_POINTER: u32 = 0x8041_0711;
 const CELL_SPURS_JOB_ERROR_INVAL: u32 = 0x8041_0a02;
 const CELL_SPURS_JOB_ERROR_NOMEM: u32 = 0x8041_0a04;
+const CELL_SPURS_JOB_ERROR_PERM: u32 = 0x8041_0a09;
+const CELL_SPURS_JOB_ERROR_STAT: u32 = 0x8041_0a0f;
 const CELL_SPURS_JOB_ERROR_ALIGN: u32 = 0x8041_0a10;
 const CELL_SPURS_JOB_ERROR_NULL_POINTER: u32 = 0x8041_0a11;
+const CELL_SPURS_POLICY_MODULE_ERROR_ALIGN: u32 = 0x8041_0810;
+const CELL_SPURS_POLICY_MODULE_ERROR_NULL_POINTER: u32 = 0x8041_0811;
 const CELL_SPURS_TASK_ERROR_AGAIN: u32 = 0x8041_0901;
 const CELL_SPURS_TASK_ERROR_INVAL: u32 = 0x8041_0902;
 const CELL_SPURS_TASK_ERROR_NOMEM: u32 = 0x8041_0904;
@@ -313,6 +317,7 @@ const CELL_SPURS_EVENT_FLAG_ANY2ANY: u8 = 3;
 const CELL_SPURS_EVENT_FLAG_INVALID_SPU_PORT: u8 = 0xff;
 const CELL_SPURS_JOB_CHAIN_ATTRIBUTE_SIZE: u64 = 0x40;
 const CELL_SPURS_JOB_CHAIN_SIZE: u64 = 0x110;
+const CELL_SPURS_JOB_REVISION_1: u8 = 1;
 const CELL_SPURS_JOB_GUARD_SIZE: u64 = 0x80;
 const CELL_SPURS_MAX_WORKLOAD2: u32 = 32;
 const CELL_SPURS_TASKSET_SIZE: u64 = 128 * 50;
@@ -334,6 +339,7 @@ const CELL_SPURS_SAF_SPU_TGT_EXCLUSIVE_NON_CONTEXT: u32 = 0x2000_0000;
 const CELL_SPURS_SAF_SPU_MEMORY_CONTAINER_SET: u32 = 0x4000_0000;
 const CELL_SPURS_SAF_EXIT_IF_NO_WORK: u32 = 0x0000_0001;
 const CELL_SPURS_SAF_SECOND_VERSION: u32 = 0x0000_0004;
+const CELL_SPURS_WKL_STATE_RUNNABLE: u8 = 2;
 const CELL_SPURS_SF1_32_WORKLOADS: u8 = 0x40;
 const CELL_SPURS_SF1_EXIT_IF_NO_WORK: u8 = 0x80;
 const CELL_SPURS_SIZE: u64 = 0x1000;
@@ -342,11 +348,15 @@ const SYS_SPU_THREAD_GROUP_TYPE_NORMAL: u32 = 0;
 const SYS_SPU_THREAD_GROUP_TYPE_EXCLUSIVE_NON_CONTEXT: u32 = 0x18;
 /// `CellSpurs` guest-structure offsets (PS3 SDK / RPCS3 cellSpurs.h).
 const CELL_SPURS_WKL_FLAG_OFFSET: u64 = 0x6c;
+const CELL_SPURS_WKL_SIGNAL1_OFFSET: u64 = 0x70;
 const CELL_SPURS_FLAGS1_OFFSET: u64 = 0x74;
 const CELL_SPURS_NSPUS_OFFSET: u64 = 0x76;
 const CELL_SPURS_WKL_FLAG_RECEIVER_OFFSET: u64 = 0x77;
+const CELL_SPURS_WKL_SIGNAL2_OFFSET: u64 = 0x78;
+const CELL_SPURS_WKL_STATE1_OFFSET: u64 = 0x80;
 const CELL_SPURS_WKL_ENABLED_OFFSET: u64 = 0xb0;
 const CELL_SPURS_SYS_SRV_PREEMPT_WKL_ID_OFFSET: u64 = 0xc0;
+const CELL_SPURS_WKL_STATE2_OFFSET: u64 = 0xd0;
 const CELL_SPURS_TRACE_BUFFER_OFFSET: u64 = 0x900;
 const CELL_SPURS_UNK11_OFFSET: u64 = 0x988;
 const CELL_SPURS_UNK12_OFFSET: u64 = 0x98c;
@@ -358,6 +368,7 @@ const CELL_SPURS_HANDLER_DIRTY_OFFSET: u64 = 0xd64;
 const CELL_SPURS_HANDLER_WAITING_OFFSET: u64 = 0xd65;
 const CELL_SPURS_HANDLER_EXITING_OFFSET: u64 = 0xd66;
 const CELL_SPURS_ENABLE_EH_OFFSET: u64 = 0xd68;
+const CELL_SPURS_EXCEPTION_OFFSET: u64 = 0xd6c;
 const CELL_SPURS_SPU_IMAGE_OFFSET: u64 = 0xd70;
 const CELL_SPURS_FLAGS_OFFSET: u64 = 0xd80;
 const CELL_SPURS_SPU_PRIORITY_OFFSET: u64 = 0xd84;
@@ -1736,6 +1747,9 @@ impl Ppc64 {
             }
             (imports::CELL_SPURS, imports::NID_CELL_SPURS_JOB_GUARD_RESET) => {
                 self.hle_cell_spurs_job_guard_reset()?;
+            }
+            (imports::CELL_SPURS, imports::NID_CELL_SPURS_RUN_JOB_CHAIN) => {
+                self.hle_cell_spurs_run_job_chain()?;
             }
             (imports::CELL_SYNC, nid) => self.hle_cell_sync(nid, stub)?,
             _ => {
@@ -4201,6 +4215,109 @@ impl Ppc64 {
         let ncount1 = self.memory.read_u32(job_guard + 0x04)?;
         self.memory.write_u32(job_guard, ncount1)?;
         self.gpr[3] = 0;
+        Ok(())
+    }
+
+    /// HLE `cellSpursRunJobChain(jobChain)`: validate the 128-byte-aligned
+    /// 0x110-byte job chain, read `workloadId` (+0x74) and `jmVer` (+0x2d),
+    /// then perform the `cellSpursSendWorkloadSignal(spurs, workloadId)`
+    /// (ignored result) and `cellSpursWakeUp(spurs)` effects on the 64-bit
+    /// `spurs` pointer at +0x78. No SPU job or handler thread exists, so a
+    /// successful wakeup only sets `handlerDirty`.
+    fn hle_cell_spurs_run_job_chain(&mut self) -> Result<()> {
+        const WHAT: &str = "cellSpursRunJobChain";
+        let job_chain = self.gpr[3] as u32 as u64;
+        if job_chain == 0 {
+            self.hle_err(CELL_SPURS_JOB_ERROR_NULL_POINTER);
+            return Ok(());
+        }
+        if job_chain % 128 != 0 {
+            self.hle_err(CELL_SPURS_JOB_ERROR_ALIGN);
+            return Ok(());
+        }
+        if !self.hle_range_mapped(job_chain, CELL_SPURS_JOB_CHAIN_SIZE) {
+            return Err(Error::Execution(format!(
+                "HLE {WHAT}: job chain at {job_chain:#x} is not mapped"
+            )));
+        }
+        let workload_id = self.memory.read_u32(job_chain + 0x74)?;
+        if workload_id >= CELL_SPURS_MAX_WORKLOAD2 {
+            self.hle_err(CELL_SPURS_JOB_ERROR_INVAL);
+            return Ok(());
+        }
+        let jm_ver = self.memory.read_u8(job_chain + 0x2d)?;
+        if jm_ver <= CELL_SPURS_JOB_REVISION_1 {
+            self.hle_err(CELL_SPURS_JOB_ERROR_PERM);
+            return Ok(());
+        }
+        // `CellSpursJobChain::spurs` is a big-endian 64-bit guest pointer;
+        // RPCS3 converts it to a 32-bit `vm::ptr<CellSpurs>` before use.
+        let spurs = self.memory.read_u64(job_chain + 0x78)? as u32 as u64;
+        if spurs != 0 && spurs % 128 == 0 {
+            // SendWorkloadSignal and WakeUp only touch CellSpurs fields below
+            // the exception word at +0xd6c.
+            if !self.hle_range_mapped(spurs, CELL_SPURS_EXCEPTION_OFFSET + 4) {
+                return Err(Error::Execution(format!(
+                    "HLE {WHAT}: spurs at {spurs:#x} is not mapped"
+                )));
+            }
+            let flags1 = self.memory.read_u8(spurs + CELL_SPURS_FLAGS1_OFFSET)?;
+            let wid_valid =
+                workload_id < 16 || flags1 & CELL_SPURS_SF1_32_WORKLOADS != 0;
+            let wkl_enabled = self
+                .memory
+                .read_u32(spurs + CELL_SPURS_WKL_ENABLED_OFFSET)?;
+            let exception = self
+                .memory
+                .read_u32(spurs + CELL_SPURS_EXCEPTION_OFFSET)?;
+            let state_offset = if workload_id < 16 {
+                CELL_SPURS_WKL_STATE1_OFFSET + u64::from(workload_id)
+            } else {
+                CELL_SPURS_WKL_STATE2_OFFSET + u64::from(workload_id - 16)
+            };
+            let state = self.memory.read_u8(spurs + state_offset)?;
+            // cellSpursSendWorkloadSignal: its error is ignored by
+            // cellSpursRunJobChain; only a valid enabled runnable workload sets
+            // the signal bit.
+            if wid_valid
+                && wkl_enabled & (0x8000_0000u32 >> workload_id) != 0
+                && exception == 0
+                && state == CELL_SPURS_WKL_STATE_RUNNABLE
+            {
+                let signal_offset = if workload_id < 16 {
+                    CELL_SPURS_WKL_SIGNAL1_OFFSET
+                } else {
+                    CELL_SPURS_WKL_SIGNAL2_OFFSET
+                };
+                let signals = self.memory.read_u16(spurs + signal_offset)?;
+                self.memory.write_u16(
+                    spurs + signal_offset,
+                    signals | (0x8000u16 >> (workload_id % 16)),
+                )?;
+            }
+            // cellSpursWakeUp: a set exception word returns POLICY STAT, which
+            // cellSpursRunJobChain translates to CELL_SPURS_JOB_ERROR_STAT.
+            // Otherwise handlerDirty is set; a handlerWaiting flag would
+            // signal the handler thread in RPCS3, but no handler thread exists
+            // in this model and handlerWaiting is left unchanged.
+            if exception != 0 {
+                self.hle_err(CELL_SPURS_JOB_ERROR_STAT);
+                return Ok(());
+            }
+            self.memory
+                .write_u8(spurs + CELL_SPURS_HANDLER_DIRTY_OFFSET, 1)?;
+            self.gpr[3] = 0;
+            return Ok(());
+        }
+        // A null or misaligned spurs pointer makes cellSpursSendWorkloadSignal
+        // and cellSpursWakeUp fail without dereferencing it; RunJobChain
+        // returns the WakeUp policy error unchanged.
+        let wakeup_error = if spurs == 0 {
+            CELL_SPURS_POLICY_MODULE_ERROR_NULL_POINTER
+        } else {
+            CELL_SPURS_POLICY_MODULE_ERROR_ALIGN
+        };
+        self.hle_err(wakeup_error);
         Ok(())
     }
 

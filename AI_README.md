@@ -64,60 +64,73 @@ Main folders:
 - The 2026-12-19 and 2026-12-20 PS3 work (source, tests, docs and this
   `AI_README.md`) is committed on `master`. Never run `git checkout`,
   `git reset`, `git clean` or any command that discards uncommitted changes.
-- With the disc attached, the real GTA IV EBOOT runs to **70,640,213
-  instructions** and stops loudly at the next unimplemented import:
-  - Library: `cellSpurs`
-  - NID: `0xf31731bb` (`cellSpursRunJobChain`)
-  - Stub: `0xe7710c`, HLE PC: `0x3f01029c`, LR: `0xa0a6b0`
-  - r3 = `0x40087a00` (job chain pointer), r4 = `0x4008c800`, r5 = 0, r6 = 0,
-    r7 = 1, r8 = 4, r9 = `0x10`, r10 = 5, r11 = 5, r12 = `0x3f000538`,
-    r29 = `0x780`.
-- The next task is to implement minimal `cellSpursRunJobChain` support, add
-  tests and docs, then rerun the real EBOOT to find the next blocker. The NID
-  is only promoted in `imports.rs` (`NID_CELL_SPURS_RUN_JOB_CHAIN =
-  0xf317_31bb`, named `cellSpursRunJobChain` in `nid_name`), with no handler
-  and no dispatch arm.
-- Everything before that stop is implemented and tested, up to and including
-  `cellSpursJobGuardReset` (NID `0x00af2519`): low 32 bits of r3 are the job
-  guard pointer (high bits ignored); a null pointer returns
-  `CELL_SPURS_JOB_ERROR_NULL_POINTER` `0x80410a11` first, a pointer not
-  128-byte aligned returns `CELL_SPURS_JOB_ERROR_ALIGN` `0x80410a10`, then the
-  mapped 0x80-byte job guard is required (unmapped fails loudly with
-  `Error::Execution`); on success `ncount0` at +0x00 is restored from big-endian
-  `ncount1` at +0x04, every other guard byte is untouched, and r3 returns 0.
-  The real EBOOT called it at 70,639,533 instructions with job guard pointer
-  `0x4008c080` (stub `0xe76d2c`, HLE PC `0x3f010220`, LR `0xa0a72c`); it
-  returned 0 and execution continued 680 instructions to the
-  `cellSpursRunJobChain` stop. Before that, `cellSpursJobGuardInitialize` (NID
-  `0x68aaeba9`) succeeded at 70,639,516 instructions with job chain pointer
-  `0x40087a00`, job guard pointer `0x4008c080`, notifyCount 1, requestSpuCount
-  0 and autoReset 1, and `cellGcmSys` `cellGcmAddressToOffset` (NID
-  `0x21ac3697`) succeeded at 70,575,982 instructions. The README, `CLAUDE.md`,
-  `docs/ARCHITECTURE.md`, `docs/COMPATIBILITY.md` and
-  `docs/GTA_IV_ANALYSIS.md` describe the full list.
+- With the disc attached, the real GTA IV EBOOT runs to **70,839,954
+  instructions** and stops loudly at a non-import error:
+  - PC: `0x6fa398`, LR: `0xa20174`, instruction word `0xf8e60000`
+    (`std r7,0(r6)`), r6 = `0xc0f08080`, r7 = `0x81e9c00000000`
+  - Error: `execution error: unmapped memory write at 0xc0f08080` (exit 1)
+  - The address is RSX local-memory offset `0xf08080` (`0xc0000000 +
+    0x00f08080`), inside the recorded local size `0x0F200000` but beyond the
+    `0x301000` bytes that `cellGcmInit2_xB70B4AD3` maps at `0xC0000000` (the
+    full local size would exceed the modeled 256 MiB memory limit).
+- `cellSpursRunJobChain` (NID `0xf31731bb`) is now implemented: low 32 bits of
+  r3 are the job chain pointer (high bits ignored); null ->
+  `CELL_SPURS_JOB_ERROR_NULL_POINTER` `0x80410a11` first, not 128-byte aligned
+  -> `CELL_SPURS_JOB_ERROR_ALIGN` `0x80410a10`, mapped 0x110-byte job chain
+  required (else loud `Error::Execution`), `workloadId` +0x74 >= 32 ->
+  `CELL_SPURS_JOB_ERROR_INVAL` `0x80410a02`, `jmVer` +0x2d <= 1 ->
+  `CELL_SPURS_JOB_ERROR_PERM` `0x80410a09`; reads the big-endian u64 `spurs`
+  pointer at +0x78 using the low 32 bits. A null or misaligned spurs pointer
+  returns the WakeUp policy error `0x80410811`/`0x80410810` unchanged without
+  dereferencing; an aligned pointer requires the mapped prefix through +0xd70
+  (else loud `Error::Execution`). The ignored `cellSpursSendWorkloadSignal`
+  result is modeled by setting bit `0x8000 >> (wid % 16)` in `wklSignal1`
+  +0x70 or `wklSignal2` +0x78 only for a valid workload (`flags1` +0x74 /
+  `SF1_32_WORKLOADS`, enabled in `wklEnabled` +0xb0, clear exception +0xd6c,
+  state RUNNABLE=2 in `wklState1` +0x80 / `wklState2` +0xd0).
+  `cellSpursWakeUp` returns `CELL_SPURS_JOB_ERROR_STAT` `0x80410a0f` on a
+  nonzero exception, otherwise sets `handlerDirty` +0xd64=1 and returns 0.
+  No handler thread, PPU mutex/cond or wakeup exists, so `handlerWaiting` is
+  unchanged. The state model registers no workload state
+  (`CreateJobChainWithAttribute` does not register entries and
+  `InitializeWithAttribute` zeroes the state bytes), so on the real EBOOT
+  (`job chain +0x2d=2`, `+0x74=6`, `+0x78=0x1939b80`, `flags1=0`,
+  `wklEnabled=0xffff`, `exception=0`, `wklState1[6]=0`) the call succeeds at
+  70,640,213 instructions (returns 0 at 70,640,214, LR `0xa0a6b0`,
+  `handlerDirty=1`) without setting a signal bit.
+- Everything before that is implemented and tested, up to and including
+  `cellSpursRunJobChain`; the earlier `cellSpursJobGuardReset` (NID
+  `0x00af2519`) and `cellSpursJobGuardInitialize` (NID `0x68aaeba9`) calls
+  succeeded at 70,639,533 and 70,639,516 instructions, and `cellGcmSys`
+  `cellGcmAddressToOffset` (NID `0x21ac3697`) succeeded at 70,575,982
+  instructions. The README, `CLAUDE.md`, `docs/ARCHITECTURE.md`,
+  `docs/COMPATIBILITY.md` and `docs/GTA_IV_ANALYSIS.md` describe the full
+  list.
 
 ### Research notes for the next blocker
 
-These notes are a starting point for `cellSpursRunJobChain`; check RPCS3
-`cellSpurs.cpp`/`cellSpurs.h` and ps3ida `fnids.idh` before coding.
+The next blocker is not an import, so no new NID is needed. These notes are a
+starting point for RSX local-memory mapping; check RPCS3 `cellGcmSys.cpp`,
+`RSX/GCM.h` and `sys_rsx.cpp` before coding.
 
-- NID `0xf31731bb` maps to `cellSpurs` `cellSpursRunJobChain` (named in
-  `imports.rs` as `NID_CELL_SPURS_RUN_JOB_CHAIN`; no handler yet).
-- Observed call: stub `0xe7710c`, HLE PC `0x3f01029c`, LR `0xa0a6b0`;
-  r3 = `0x40087a00` (job chain pointer), r4 = `0x4008c800`, r5 = 0, r6 = 0,
-  r7 = 1, r8 = 4, r9 = `0x10`, r10 = 5, r11 = 5, r12 = `0x3f000538`,
-  r29 = `0x780`.
-- Preliminary RPCS3 `cellSpurs.cpp` behavior (verify before coding): null job
-  chain -> `CELL_SPURS_JOB_ERROR_NULL_POINTER`; unaligned ->
-  `CELL_SPURS_JOB_ERROR_ALIGN`; mapped `workloadId` at +0x74 >= 32 ->
-  `CELL_SPURS_JOB_ERROR_INVAL`; `jmVer` at +0x2d <= `CELL_SPURS_JOB_REVISION_1`
-  (1) -> `CELL_SPURS_JOB_ERROR_PERM` `0x80410a09`; otherwise reads `spurs` at
-  +0x78, sends a workload signal and wakes up. The next blocker after
-  `cellSpursRunJobChain` is unknown until the rerun.
+- Observed stop: PC `0x6fa398` after 70,839,954 instructions, LR `0xa20174`,
+  instruction word `0xf8e60000` (`std r7,0(r6)`), r6 = `0xc0f08080` (store
+  address), r7 = `0x81e9c00000000`, r3 = `0xc0b08080`, r13 = `0xe007000`,
+  r30 = `0x10e6950`, r31 = `0x7ffe75e0`. Error text:
+  `execution stopped at PC 0x6fa398 after 70839954 instruction(s): execution
+  error: unmapped memory write at 0xc0f08080`.
+- A temporary probe traced `0xc0f08080` to `add r0,r0,r9` at PC `0x95f514`
+  (`r0=0xc0000000`, `r9=0xf08080`), local offset `0xf08080`. The recorded
+  `CellGcmConfig` local size is `0x0F200000`, but `cellGcmInit2_xB70B4AD3`
+  maps only `4096 + max(cmdSize, 32768)` bytes (`0x301000` on this disc) at
+  `0xC0000000`; mapping the full local size would exceed
+  `MAX_MEMORY_BYTES = 256 MiB` (`0x10000000`).
 - Follow the project rules: low 32 bits of r3-r argument registers are the
   parameters and high bits are ignored; a null or unmapped pointer where the
-  API has no error code should fail loudly with `Error::Execution`; add the
-  next blocker NID and name only, with no handler.
+  API has no error code should fail loudly with `Error::Execution`; only add a
+  next blocker NID and name when the next stop is an unimplemented import.
+  This task is scoped to `cellSpursRunJobChain` only; do not widen RSX memory
+  mapping without being asked.
 
 ## How we do the work
 
@@ -232,7 +245,7 @@ target/release/ps3-run.exe /tmp/playbox-eboot.bin \
 rm -f /tmp/playbox-eboot.bin /tmp/playbox-*.log
 ```
 
-The run currently stops with exit code 1 at `cellSpurs` `cellSpursRunJobChain` after 70,640,213 instructions. The preflight check is:
+The run currently stops with exit code 1 at PC `0x6fa398` after 70,839,954 instructions with `unmapped memory write at 0xc0f08080` (RSX local memory beyond the mapped `0x301000`-byte command buffer; not an import). The preflight check is:
 
 ```bash
 target/release/ps3-boot.exe "$ISO" --dkey "$DKEY"
@@ -293,7 +306,8 @@ Rules for commits:
   push again. Never force-push `master` and never push to `upstream`.
 - **The 2026-12-19/2026-12-20 PS3 work** (`imports.rs`, `spu.rs`, modified
   source and docs) is committed on `master` together with the
-  `cellGcmAddressToOffset`, `cellSpursJobGuardInitialize` and `cellSpursJobGuardReset` tasks and this
+  `cellGcmAddressToOffset`, `cellSpursJobGuardInitialize`, `cellSpursJobGuardReset` and
+  `cellSpursRunJobChain` tasks and this
   `AI_README.md`. Keep the working tree clean before starting the next task
   and never discard uncommitted changes.
 

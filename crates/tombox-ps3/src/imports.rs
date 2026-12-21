@@ -119,8 +119,8 @@ pub const NID_CELL_SPURS_JOB_GUARD_INITIALIZE: u32 = 0x68aa_eba9;
 /// GTA IV `cellSpurs` import after `cellSpursJobGuardInitialize`
 /// (`cellSpursJobGuardReset`).
 pub const NID_CELL_SPURS_JOB_GUARD_RESET: u32 = 0x00af_2519;
-/// Next GTA IV `cellSpurs` import after `cellSpursJobGuardReset`
-/// (`cellSpursRunJobChain`, named only; no handler).
+/// GTA IV `cellSpurs` import after `cellSpursJobGuardReset`
+/// (`cellSpursRunJobChain`).
 pub const NID_CELL_SPURS_RUN_JOB_CHAIN: u32 = 0xf317_31bb;
 pub const NID_CELL_SPURS_TASK_GENERATE_LS_PATTERN: u32 = 0x9197_915f;
 pub const NID_CELL_SPURS_CREATE_TASK: u32 = 0xbeb6_00ac;

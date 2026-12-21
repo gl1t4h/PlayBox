@@ -118,7 +118,7 @@ hypothesis to verify.
   0x10230, u32 TOC = 0x113b270}`; the loader resolves it to PC `0x10230` and
   r2 `0x113b270`, binds the 15-library/194-import PRX table to HLE descriptors
   and sets up process entry/PT_TLS. `ps3-run --max-steps 100000000` reaches
-  70,640,213 instructions (including a 208 MiB `sys_memory_allocate`,
+  70,839,954 instructions (including a 208 MiB `sys_memory_allocate`,
   VMX/AltiVec code, FP estimates, `sys_spu_initialize`, the `cellSpurs`
   job-chain/job-guard/taskset/event-flag/task set-up and one
   `cellSyncMutexInitialize` call); the launcher uses the 50,000,000 default
@@ -184,11 +184,19 @@ hypothesis to verify.
   r3=`0x4008c080` job guard pointer, r4=`0x4008c080`, r5=0, r6=0, r7=1, r8=4,
   r9=`0x7ffef950`, r10=5, r11=5, r12=`0x3f000440`, r29=0) succeeds: the
   0x80-byte job guard `ncount0` is restored from `ncount1` and r3 returns 0.
-  Execution continues 680 instructions to 70,640,213 and stops at the
-  unimplemented `cellSpurs` `cellSpursRunJobChain` import (NID `0xf31731bb`,
+  Execution continues 680 instructions to 70,640,213, where `cellSpurs` `cellSpursRunJobChain(0x40087a00)` (NID `0xf31731bb`,
   stub `0xe7710c`, HLE PC `0x3f01029c`, LR `0xa0a6b0`; r3=`0x40087a00` job
   chain pointer, r4=`0x4008c800`, r5=0, r6=0, r7=1, r8=4, r9=`0x10`, r10=5,
-  r11=5, r12=`0x3f000538`, r29=`0x780`).
+  r11=5, r12=`0x3f000538`, r29=`0x780`) succeeds: the job chain has `jmVer=2`
+  at +0x2d, `workloadId=6` at +0x74 and the SPURS pointer `0x1939b80` at +0x78;
+  the modeled SPURS at `0x1939b80` has `flags1=0`, `wklEnabled=0xffff`,
+  `exception=0`, `handlerWaiting=0` and `wklState1[6]=0`, so no workload
+  signal bit is set, `handlerDirty` becomes 1 and r3 returns 0 at 70,640,214
+  instructions. Execution continues 199,740 instructions to 70,839,954 and
+  stops loudly at PC `0x6fa398` (`std r7,0(r6)`, LR `0xa20174`;
+  r6=`0xc0f08080`, r7=`0x81e9c00000000`) with `unmapped memory write at
+  0xc0f08080`: RSX local memory beyond the `0x301000` bytes mapped at
+  `0xC0000000` is not mapped (not a missing import; no next import NID).
   The earlier VMX `lvx` stop at PC `0xa92244`, the 38-instruction unmapped
   read at `0x39800000` (unresolved `sysPrxForUser` `sys_initialize_tls` stub
   slot, see section 8), the `cellSpursEventFlagWait` stop, the
@@ -200,7 +208,8 @@ hypothesis to verify.
   the `cellGcmSetDisplayBuffer` stop, the `cellVideoOutConfigure` stop, the
   `cellGcmAddressToOffset` stop, the `cellSpursJobGuardInitialize` stop and
   the `cellSpursJobGuardReset` stop are resolved (70,639,533 instructions now
-  continue to the `cellSpursRunJobChain` stop at 70,640,213).
+  continue to the `cellSpursRunJobChain` call at 70,640,213 and the
+  non-import unmapped write stop at 70,839,954).
 
 ## 4. PARAM.SFO
 
@@ -1636,6 +1645,100 @@ hypothesis to verify.
   `docs/COMPATIBILITY.md`, `docs/ARCHITECTURE.md`,
   `docs/TECHNICAL_DEBT.md`, `docs/GTA_IV_ANALYSIS.md`,
   `docs/PS3_RESEARCH.md` (section 8u), `docs/DECISIONS.md` (PS3-ADR-040),
+  `docs/DEVELOPMENT_LOG.md`, `crates/tombox-ps3/src/boot.rs` preflight wording
+  and `installer/notice.rtf`.
+
+## 8v. Minimal cellSpurs cellSpursRunJobChain and first non-import stop (2026-12-20)
+
+- `[DOC]` RPCS3 `cellSpurs.cpp` `error_code
+  cellSpursRunJobChain(vm::ptr<CellSpursJobChain> jobChain)`: a null pointer
+  returns `CELL_SPURS_JOB_ERROR_NULL_POINTER` (`0x80410a11`); a pointer not
+  128-byte aligned returns `CELL_SPURS_JOB_ERROR_ALIGN` (`0x80410a10`);
+  `workloadId` (big-endian `u32` at +0x74) >= 32 returns
+  `CELL_SPURS_JOB_ERROR_INVAL` (`0x80410a02`); `jmVer` (u8 at +0x2d)
+  <= `CELL_SPURS_JOB_REVISION_1` (1) returns `CELL_SPURS_JOB_ERROR_PERM`
+  (`0x80410a09`). It then reads the big-endian u64 `spurs` pointer at +0x78
+  (low 32 bits used), calls `cellSpursSendWorkloadSignal(spurs,
+  workloadId)` ignoring its return, calls `cellSpursWakeUp(spurs)`, maps
+  WakeUp `POLICY STAT` to `CELL_SPURS_JOB_ERROR_STAT` (`0x80410a0f`) and
+  returns any other WakeUp error unchanged.
+- `[DOC]` RPCS3 `cellSpursSendWorkloadSignal` (`cellSpurs.cpp`): null or
+  misaligned spurs returns `CELL_SPURS_POLICY_MODULE_ERROR_NULL_POINTER`
+  (`0x80410811`) / `CELL_SPURS_POLICY_MODULE_ERROR_ALIGN` (`0x80410810`);
+  `workloadId >= 16` without `SF1_32_WORKLOADS` (`flags1` +0x74 bit `0x40`),
+  or `>= 32`, returns `CELL_SPURS_POLICY_MODULE_ERROR_INVAL` (`0x80410802`);
+  a clear `wklEnabled` (+0xb0) bit `0x80000000 >> workloadId` returns
+  `CELL_SPURS_POLICY_MODULE_ERROR_SRCH` (`0x80410805`); a nonzero exception
+  word (+0xd6c) or workload state (`wklState1` +0x80 / `wklState2` +0xd0)
+  other than `RUNNABLE` (2) returns `CELL_SPURS_POLICY_MODULE_ERROR_STAT`
+  (`0x8041080f`); success sets `0x8000 >> (workloadId % 16)` in big-endian
+  u16 `wklSignal1` (+0x70) or `wklSignal2` (+0x78). RPCS3
+  `cellSpursWakeUp`: null/misaligned spurs returns the same policy errors;
+  a nonzero exception returns policy `STAT`; otherwise it sets
+  `handlerDirty` (+0xd64) to 1 (and would signal the handler thread if
+  `handlerWaiting` were set).
+- `[IMP]` `ppc.rs` dispatch arm `(CELL_SPURS, NID_CELL_SPURS_RUN_JOB_CHAIN)` ->
+  `hle_cell_spurs_run_job_chain()`: low 32 bits of r3 are the job chain
+  pointer (high bits ignored); validation order and error codes above; the
+  mapped 0x110-byte job chain is required (else loud `Error::Execution`).
+  The big-endian u64 spurs pointer at +0x78 keeps its low 32 bits: null or
+  misaligned returns the WakeUp policy error unchanged without dereferencing;
+  an aligned pointer requires the mapped prefix through the exception word
+  end +0xd70 (else loud `Error::Execution`). The ignored
+  `SendWorkloadSignal` result is modeled by setting the signal bit only when
+  valid (32-workload flag, enabled bit, no exception, state `RUNNABLE`);
+  `WakeUp` returns `CELL_SPURS_JOB_ERROR_STAT` on a nonzero exception,
+  otherwise sets `handlerDirty=1` and returns 0. No handler thread, PPU
+  mutex/cond or handler-thread wakeup exists, so `handlerWaiting` is left
+  untouched.
+- `[IMP]` `imports.rs`: `NID_CELL_SPURS_RUN_JOB_CHAIN` (`0xf317_31bb`) is
+  documented as implemented (`cellSpursRunJobChain` in the NID-name table).
+  No new NID was added: the next stop is not an import.
+- `[TEST]` `exec.rs` adds `run_job_chain_call_elf`, `seed_run_job_chain` and
+  three tests:
+  `hle_cell_spurs_run_job_chain_signals_workload_and_marks_handler_dirty`
+  (NID names, high-bit masking of r3 and the spurs pointer field, wid 0 and
+  wid 19 in SPURS2 mode signal bits with other bits preserved,
+  `handlerDirty=1`, `handlerWaiting` unchanged, job chain unchanged),
+  `hle_cell_spurs_run_job_chain_validates_order_and_state` (null/alignment
+  order, high-bit zero null, workloadId 32/0xffffffff, jmVer 0/1, high bits
+  in r3 ignored, null/misaligned spurs policy errors unchanged, wid 19
+  without `SF1_32_WORKLOADS` ignored as INVAL, disabled workload ignored as
+  SRCH, non-runnable state ignored, wid 15/16 boundaries, nonzero exception
+  returns JOB STAT without `handlerDirty` change, errors leave memory
+  unchanged) and
+  `hle_cell_spurs_run_job_chain_unmapped_pointers_fail_loudly` (unmapped or
+  cross-page job chain, unmapped spurs, and a mapped spurs prefix ending
+  before +0xd70 fail loudly with `Error::Execution` without partial writes).
+  249 unit tests and 4 integration tests pass.
+- `[OBS]` Real EBOOT: `cellSpursRunJobChain(0x40087a00)` is called at
+  70,640,213 instructions (NID `0xf31731bb`, stub `0xe7710c`, HLE PC
+  `0x3f01029c`, LR `0xa0a6b0`; r3=`0x40087a00` job chain pointer,
+  r4=`0x4008c800`, r5=0, r6=0, r7=1, r8=4, r9=`0x10`, r10=5, r11=5,
+  r12=`0x3f000538`, r29=`0x780`): job chain +0x2d=`2`, +0x74=`6`,
+  +0x78=`0x1939b80`; the mapped SPURS at `0x1939b80` has `flags1=0`,
+  `wklEnabled=0xffff`, `exception=0`, `handlerWaiting=0` and
+  `wklState1[6]=0`. The handler sets `handlerDirty=1` and returns 0 at
+  70,640,214 instructions (LR `0xa0a6b0`; no workload signal bit is set
+  because the state model registers no workload state for the SPURS). A
+  temporary probe confirmed `cellSpursInitializeWithAttribute` zeroes the
+  state fields and `cellSpursCreateJobChainWithAttribute` does not register
+  workload state.
+- `[OBS]` Execution then continues 199,740 instructions and stops at
+  70,839,954 instructions, PC `0x6fa398`, LR `0xa20174`, instruction word
+  `0xf8e60000` (`std r7,0(r6)`), with `Error::Execution("unmapped memory
+  write at 0xc0f08080")`, exit 1. A temporary probe traced `0xc0f08080` to
+  `add r0,r0,r9` at PC `0x95f514` (`r0=0xc0000000`, `r9=0xf08080`). The
+  address is local-memory offset `0xf08080`, inside the recorded local size
+  `0x0F200000`, but `cellGcmInit2_xB70B4AD3` maps only
+  `4096 + max(cmdSize, 32768)` bytes (`0x301000` on this disc) at
+  `0xC0000000`; mapping the full local size would exceed the modeled
+  `MAX_MEMORY_BYTES = 256 MiB` limit. This is a non-import RSX local-memory
+  mapping blocker; no next NID is involved.
+- Docs updated: `README.md`, `CLAUDE.md`, `AI_README.md`,
+  `docs/COMPATIBILITY.md`, `docs/ARCHITECTURE.md`,
+  `docs/TECHNICAL_DEBT.md`, `docs/GTA_IV_ANALYSIS.md`,
+  `docs/PS3_RESEARCH.md` (section 8v), `docs/DECISIONS.md` (PS3-ADR-041),
   `docs/DEVELOPMENT_LOG.md`, `crates/tombox-ps3/src/boot.rs` preflight wording
   and `installer/notice.rtf`.
 ## 9. References

@@ -56,7 +56,7 @@ PS3 port.
   parsing/binding (`imports.rs`: `PT_PROC_PRX_PARAM` / `sys_proc_prx_param`
   libstub records, NID names, HLE descriptor layout; 15 libraries / 194
   imports on the GTA IV EBOOT; malformed tables fail loudly), fail-loud boot
-  preflight. 246 unit tests and 4 integration tests pass.
+  preflight. 249 unit tests and 4 integration tests pass.
 - `ps3-inspect` (`--dkey`, `--rpf`, `--rpf-extract`, `--extract`, `--eboot`),
   `ps3-boot` (`--dkey`) and `ps3-run` (plain ELF or SELF) binaries.
 - `crates/tombox-launcher`: Windows launcher (`playbox-launcher.exe`, eframe
@@ -142,10 +142,28 @@ PS3 port.
   aligned -> `CELL_SPURS_JOB_ERROR_ALIGN` `0x80410a10`, then a mapped 0x80-byte
   job guard is required (else loud `Execution`); success writes `ncount0` +0x00
   from `ncount1` +0x04 big-endian and returns 0, leaving all other guard bytes
-  untouched), `cellVideoOutSetGamma`,
+  untouched), `cellSpursRunJobChain` (RPCS3 `error_code
+  cellSpursRunJobChain(CellSpursJobChain *jobChain)`: low 32 bits of r3 are
+  the job chain pointer, high bits ignored; null -> `CELL_SPURS_JOB_ERROR_NULL_POINTER`
+  `0x80410a11` first, not 128-byte aligned -> `CELL_SPURS_JOB_ERROR_ALIGN`
+  `0x80410a10`, mapped 0x110-byte job chain required (else loud `Execution`),
+  `workloadId` +0x74 >= 32 -> `CELL_SPURS_JOB_ERROR_INVAL` `0x80410a02`,
+  `jmVer` +0x2d <= 1 -> `CELL_SPURS_JOB_ERROR_PERM` `0x80410a09`; then reads
+  big-endian u64 `spurs` +0x78 using the low 32 bits: null/misaligned ->
+  WakeUp policy errors `0x80410811`/`0x80410810` unchanged, aligned mapped
+  pointer required through +0xd70 (else loud `Execution`),
+  `cellSpursSendWorkloadSignal` result ignored (sets bit `0x8000 >> (wid % 16)`
+  in `wklSignal1` +0x70 or `wklSignal2` +0x78 only when the workload is valid
+  under `flags1` +0x74 / `SF1_32_WORKLOADS`, enabled in `wklEnabled` +0xb0, has
+  no exception +0xd6c and is RUNNABLE=2 in `wklState1` +0x80 / `wklState2`
+  +0xd0), and `cellSpursWakeUp` (nonzero exception -> `CELL_SPURS_JOB_ERROR_STAT`
+  `0x80410a0f`; else sets `handlerDirty` +0xd64=1 and returns 0; `handlerWaiting`
+  is unchanged because no handler thread exists; the model's job-chain writer
+  registers no workload/state entries and initialization zeroes state bytes),
+  `cellVideoOutSetGamma`,
   a `cellSpurs` subset (`_cellSpursAttributeInitialize`, name prefix, thread
   group type, `cellSpursInitializeWithAttribute`, job-chain attribute
-  initialize/halt-on-error/create, job-guard initialize/reset, taskset create, event-flag
+  initialize/halt-on-error/create, job-guard initialize/reset/run-chain, taskset create, event-flag
   initialize/attach/wait/try-wait, task LS-pattern, and `cellSpursCreateTask`
   which builds the task from its `TaskInfo` and ELF and runs it on the SPU
   interpreter in `spu.rs` until it blocks or exits; the interpreter has a
@@ -184,7 +202,7 @@ PS3 port.
   and TOC r2 0x113b270, binds 15 libraries / 194 PRX imports (PT_PROC_PRX_PARAM
   libstub) to HLE descriptors and sets PS3 process-entry registers/PT_TLS.
   `ps3-boot --dkey` passes preflight (exit 0). `ps3-run <eboot> --disc <iso>
-  --dkey <spec> --max-steps 100000000` reaches 70,640,213 instructions: TLS, lwmutex, module load/unload,
+  --dkey <spec> --max-steps 100000000` reaches 70,839,954 instructions: TLS, lwmutex, module load/unload,
   gamma, priority, user memory size, a 208 MiB `sys_memory_allocate`
   (`0x40000000`, flags `0x400`), two `cellSpurs` set-up sequences, VMX/lvx code,
   single-precision FP estimates, `sys_spu_initialize`, the `cellSpurs` job-chain
@@ -262,11 +280,19 @@ PS3 port.
   pointer, r4=`0x4008c080`, r5=0, r6=0, r7=1, r8=4, r9=`0x7ffef950`, r10=5,
   r11=5, r12=`0x3f000440`, r29=0) is accepted: `ncount0` is restored from
   `ncount1` and r3 returns 0. Execution continues 680 instructions to
-  70,640,213 and stops loudly at the unimplemented `cellSpurs`
-  `cellSpursRunJobChain` import (NID `0xf31731bb`, stub `0xe7710c`, HLE PC
-  `0x3f01029c`, LR `0xa0a6b0`; r3=`0x40087a00` job chain pointer,
-  r4=`0x4008c800`, r5=0, r6=0, r7=1, r8=4, r9=`0x10`, r10=5, r11=5,
-  r12=`0x3f000538`, r29=`0x780`), exit 1.
+  70,640,213, where `cellSpursRunJobChain(0x40087a00)` (NID `0xf31731bb`, stub
+  `0xe7710c`, HLE PC `0x3f01029c`, LR `0xa0a6b0`; r3=`0x40087a00` job chain
+  pointer, r4=`0x4008c800`, r5=0, r6=0, r7=1, r8=4, r9=`0x10`, r10=5, r11=5,
+  r12=`0x3f000538`, r29=`0x780`) is accepted: the job chain (`jmVer=2`,
+  `workloadId=6`) and SPURS pointer `0x1939b80` validate, `handlerDirty`
+  becomes 1 and r3 returns 0 at 70,640,214 instructions (no workload signal
+  bit is set because the model registers no workload state; no handler thread
+  exists). Execution continues 199,740 instructions to 70,839,954 and stops
+  loudly at PC `0x6fa398` (`std r7,0(r6)`, LR `0xa20174`; r6=`0xc0f08080`
+  store address, r7=`0x81e9c00000000`) with `execution error: unmapped memory
+  write at 0xc0f08080`, exit 1: RSX local memory beyond the `0x301000` bytes
+  mapped at `0xC0000000` is not mapped (not a missing import; no next import
+  NID).
   Without the disc key the preflight still reports 2 blockers. Rule 4
   allows decryption for local use; decrypted game files are never committed or
   published.
@@ -309,11 +335,16 @@ PS3 port.
    `cellSpursJobGuardInitialize(0x40087a00, 0x4008c080, 1, 0, 1)` succeeds at
    70,639,516 instructions (clears/fills the 0x80-byte job guard and returns
    0), `cellSpursJobGuardReset(0x4008c080)` succeeds at 70,639,533
-   instructions (restores `ncount0` from `ncount1` and returns 0), and the
-   EBOOT now stops
-   after 70,640,213 instructions at `cellSpurs` `cellSpursRunJobChain`
-   (NID `0xf31731bb`, stub `0xe7710c`, HLE PC `0x3f01029c`). Implement
-   `cellSysutilCheckCallback`/callback delivery, `cellSpursRunJobChain`, the remaining `cellGcmSys`
+   instructions (restores `ncount0` from `ncount1` and returns 0),
+   `cellSpursRunJobChain(0x40087a00)` succeeds at 70,640,213 instructions
+   (validates the job chain and SPURS pointer, sets `handlerDirty=1` and
+   returns 0 at 70,640,214; no workload signal bit is set), and the EBOOT now
+   stops after 70,839,954 instructions at PC `0x6fa398` (`std r7,0(r6)`) with
+   `unmapped memory write at 0xc0f08080`: RSX local memory beyond the mapped
+   `0x301000`-byte command buffer is not mapped. There is no next import NID.
+   Implement RSX local-memory mapping/limit (so local addresses across the full
+   `0x0F200000` local size are mapped), `cellSysutilCheckCallback`/callback
+   delivery, the remaining `cellGcmSys`
    path (report addresses, main-memory RSX I/O space/address translation/
    unmap, command-buffer overflow callback) and the
    needed `sys_fs` close imports,

@@ -2816,3 +2816,112 @@ r12=`0x3f000538`, r29=`0x780`). Docs updated: `README.md`, `CLAUDE.md`,
 `docs/GTA_IV_ANALYSIS.md`, `docs/PS3_RESEARCH.md` (section 8u),
 `crates/tombox-ps3/src/boot.rs` preflight wording, `installer/notice.rtf`,
 `docs/DEVELOPMENT_LOG.md` and `AI_README.md`.
+
+## PS3-ADR-041 - minimal cellSpurs cellSpursRunJobChain
+
+**Date:** 2026-12-20
+
+**Problem.** After `cellSpursJobGuardReset` is accepted at 70,639,533
+instructions, the real GTA IV EBOOT continues 680 instructions to 70,640,213
+and calls `cellSpursRunJobChain(0x40087a00)` (NID `0xf31731bb`, stub
+`0xe7710c`, HLE PC `0x3f01029c`, LR `0xa0a6b0`; r3=`0x40087a00` job chain
+pointer, r4=`0x4008c800`, r5=0, r6=0, r7=1, r8=4, r9=`0x10`, r10=5, r11=5,
+r12=`0x3f000538`, r29=`0x780`). The call must validate the job chain, send
+the workload signal and wake up the SPURS, returning 0 without scheduling an
+SPU job or handler thread.
+
+**Evidence.** RPCS3 `cellSpurs.cpp` `error_code
+cellSpursRunJobChain(vm::ptr<CellSpursJobChain> jobChain)`: null returns
+`CELL_SPURS_JOB_ERROR_NULL_POINTER` `0x80410a11`; not 128-byte aligned
+returns `CELL_SPURS_JOB_ERROR_ALIGN` `0x80410a10`; `workloadId` (big-endian
+u32 +0x74) >= 32 returns `CELL_SPURS_JOB_ERROR_INVAL` `0x80410a02`; `jmVer`
+(u8 +0x2d) <= `CELL_SPURS_JOB_REVISION_1` (1) returns
+`CELL_SPURS_JOB_ERROR_PERM` `0x80410a09`. It then reads the big-endian u64
+`spurs` pointer at +0x78 (low 32 bits used), calls
+`cellSpursSendWorkloadSignal(spurs, workloadId)` ignoring its result, calls
+`cellSpursWakeUp(spurs)`, maps WakeUp `POLICY STAT` to
+`CELL_SPURS_JOB_ERROR_STAT` `0x80410a0f` and returns other WakeUp errors
+unchanged. RPCS3 `cellSpursSendWorkloadSignal` uses `flags1` (+0x74 bit
+`0x40` for 32 workloads), `wklEnabled` (+0xb0), exception (+0xd6c),
+`wklState1`/`wklState2` (+0x80/+0xd0, `RUNNABLE = 2`) and sets bit
+`0x8000 >> (wid % 16)` in `wklSignal1` (+0x70) or `wklSignal2` (+0x78);
+`cellSpursWakeUp` sets `handlerDirty` (+0xd64) = 1 on success and returns
+`STAT` on a set exception.
+
+**Decision.** Add `hle_cell_spurs_run_job_chain`, a dispatch arm for
+`cellSpurs` NID `0xf31731bb` after JobGuardReset, using the low 32 bits of
+r3 as the job chain pointer and ignoring high bits. Validate in RPCS3 order:
+null -> NULL_POINTER, unaligned -> ALIGN, mapped 0x110-byte job chain (else
+loud `Error::Execution` naming `cellSpursRunJobChain` and the pointer),
+`workloadId >= 32` -> INVAL, `jmVer <= 1` -> PERM. Read the u64 spurs pointer
+at +0x78 and keep its low 32 bits: null/misaligned returns the WakeUp
+policy errors `0x80410811`/`0x80410810` unchanged without dereferencing; an
+aligned pointer requires the mapped prefix through +0xd70 (else loud
+`Error::Execution`). Model `SendWorkloadSignal`'s ignored return by setting
+the signal bit only for a valid workload under `flags1`, enabled in
+`wklEnabled`, with a clear exception and state `RUNNABLE`; model `WakeUp`
+as `CELL_SPURS_JOB_ERROR_STAT` for a nonzero exception, otherwise
+`handlerDirty = 1` and return 0. Leave `handlerWaiting` untouched because no
+handler thread, PPU mutex/cond or thread wakeup exists. Mark
+`NID_CELL_SPURS_RUN_JOB_CHAIN` implemented and add no next NID: the next
+stop is not an import.
+
+**Rejected.** Option 1: a job/SPURS scheduler, handler thread or PPU
+mutex/cond model (out of scope and no consumers exist). Option 2: using the
+job-chain writer to synthesize workload state/enable bits (the state model
+does not own SPURS workload registration and the real EBOOT has state 0).
+Option 3: failing loudly for a null/misaligned spurs pointer (RPCS3 returns
+the WakeUp policy error without dereferencing). Option 4: returning
+SendWorkloadSignal's error before WakeUp (RPCS3 ignores it and WakeUp still
+runs and returns 0). Option 5: touching `handlerWaiting` or signalling a
+nonexistent handler thread. Option 6: widening the RSX local-memory mapping
+in this change (separate blocker outside the `cellSpurs` handler scope).
+
+**Risks / limits.** `CellSpurs` workload/state entries are not registered by
+`cellSpursCreateJobChainWithAttribute` and `cellSpursInitializeWithAttribute`
+zeroes them, so on the real EBOOT `wklState1[6] = 0` means no signal bit is
+set even though `SendWorkloadSignal` is modeled. The job chain and SPURS are
+plain guest memory with no job runtime or handler thread; the `SendWorkloadSignal`
+and `WakeUp` error codes are modeled only to the extent RPCS3 exposes them
+through `cellSpursRunJobChain` (SendWorkloadSignal's error is ignored).
+`handlerDirty` is visible only as guest memory. The real EBOOT now proceeds
+past all observed `cellSpurs` imports and stops after 70,839,954 instructions
+at a non-import unmapped RSX local-memory write (`0xc0f08080`), because
+`cellGcmInit2_xB70B4AD3` maps only `0x301000` bytes at `0xC0000000` (the full
+local size `0x0F200000` would exceed the modeled 256 MiB memory limit); it
+does not proceed past that write.
+
+**Tests.** Three new `exec::tests` tests:
+`hle_cell_spurs_run_job_chain_signals_workload_and_marks_handler_dirty`
+(NID name for RunJobChain; high 32
+bits of r3 and the u64 spurs field ignored; wid 0 signals `wklSignal1`;
+wid 19 with `SF1_32_WORKLOADS` signals `wklSignal2` leaving `wklSignal1`
+alone; `handlerDirty=1`, `handlerWaiting` unchanged, job chain unchanged),
+`hle_cell_spurs_run_job_chain_validates_order_and_state` (null before
+alignment, high bits zero as null, misaligned pointers, workloadId 32 and
+0xffffffff, jmVer 0/1, unmapped spurs not dereferenced when job chain
+fields fail, null/misaligned spurs return policy `0x80410811`/`0x80410810`
+unchanged, wid 19 without `SF1_32_WORKLOADS`/disabled workload/non-runnable
+state ignored without signal, wid 15/16/5 boundaries, nonzero exception
+returns `CELL_SPURS_JOB_ERROR_STAT` without changing `handlerDirty`, memory
+unchanged on errors) and
+`hle_cell_spurs_run_job_chain_unmapped_pointers_fail_loudly` (unmapped and
+cross-page job chain, unmapped aligned spurs, and a mapped spurs prefix
+ending before the exception word fail loudly with `Error::Execution` naming
+the call and pointer, leaving mapped memory unchanged). `cargo test
+--release --locked -p tombox-ps3` passes (249 unit tests and 4 integration
+tests). `cargo build --release --locked -p tombox-ps3 --bin ps3-inspect
+--bin ps3-run --bin ps3-boot`, `cargo build --release --locked -p
+tombox-launcher`, `cargo test --release --locked -p tombox-launcher` (11
+tests) and `git diff --check` exit 0. Real EBOOT:
+`cellSpursRunJobChain(0x40087a00)` succeeds at 70,640,213 instructions
+(returns 0 at 70,640,214; job chain +0x2d=`2`, +0x74=`6`, +0x78=`0x1939b80`;
+`handlerDirty` becomes 1; no signal bit); execution continues 199,740
+instructions and stops at 70,839,954 instructions, PC `0x6fa398`, LR
+`0xa20174`, word `0xf8e60000` (`std r7,0(r6)`), with
+`execution error: unmapped memory write at 0xc0f08080`, exit 1. Docs
+updated: `README.md`, `CLAUDE.md`, `AI_README.md`,
+`docs/COMPATIBILITY.md`, `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`,
+`docs/GTA_IV_ANALYSIS.md`, `docs/PS3_RESEARCH.md` (section 8v),
+`crates/tombox-ps3/src/boot.rs` preflight wording, `installer/notice.rtf` and
+`docs/DEVELOPMENT_LOG.md`.
