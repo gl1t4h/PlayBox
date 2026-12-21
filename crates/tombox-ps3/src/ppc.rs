@@ -78,9 +78,10 @@
 //!   backs `/dev_bdvd` file stat/open/read; opened files return read-only
 //!   descriptors from 3 with per-descriptor offsets that `cellFsLseek`
 //!   repositions and `cellFsRead` advances), a minimal `cellSpurs` subset
-//!   (attribute/initialize, job-chain attribute/create, taskset create,
-//!   event-flag initialize/attach/set/wait/try-wait, task LS patterns and
-//!   create-task execution on the SPU interpreter) and the `cellSync` Mutex, Barrier, Rwm, Queue and
+//!   (attribute/initialize, job-chain attribute/create, job-guard initialize,
+//!   taskset create, event-flag initialize/attach/set/wait/try-wait, task LS
+//!   patterns and create-task execution on the SPU interpreter) and the
+//!   `cellSync` Mutex, Barrier, Rwm, Queue and
 //!   LFQueue API (the four hidden `_cellSyncLFQueue...2` NIDs are implemented;
 //!   blocking waits and waiter callbacks fail loudly; ANY2ANY low-level
 //!   push/pop is implemented and only fails loudly when it would block).
@@ -312,6 +313,8 @@ const CELL_SPURS_EVENT_FLAG_ANY2ANY: u8 = 3;
 const CELL_SPURS_EVENT_FLAG_INVALID_SPU_PORT: u8 = 0xff;
 const CELL_SPURS_JOB_CHAIN_ATTRIBUTE_SIZE: u64 = 0x40;
 const CELL_SPURS_JOB_CHAIN_SIZE: u64 = 0x110;
+const CELL_SPURS_JOB_GUARD_SIZE: u64 = 0x80;
+const CELL_SPURS_MAX_WORKLOAD2: u32 = 32;
 const CELL_SPURS_TASKSET_SIZE: u64 = 128 * 50;
 const CELL_SPURS_EVENT_FLAG_SIZE: u64 = 128;
 const CELL_SPURS_EVENT_FLAG_MAX_WORKLOAD2: u32 = 32;
@@ -1727,6 +1730,9 @@ impl Ppc64 {
                     self.memory.write_u32(attr + 0x34, 1)?;
                     self.gpr[3] = 0;
                 }
+            }
+            (imports::CELL_SPURS, imports::NID_CELL_SPURS_JOB_GUARD_INITIALIZE) => {
+                self.hle_cell_spurs_job_guard_initialize()?;
             }
             (imports::CELL_SYNC, nid) => self.hle_cell_sync(nid, stub)?,
             _ => {
@@ -4115,6 +4121,56 @@ impl Ppc64 {
         self.memory
             .write_u8(job_chain + 0x94, job_memory_check << 1)?;
         let _ = max_contention;
+        self.gpr[3] = 0;
+        Ok(())
+    }
+
+    /// HLE `cellSpursJobGuardInitialize(jobChain, jobGuard, notifyCount,
+    /// requestSpuCount, autoReset)`: validate pointers, 128-byte alignment and
+    /// `jobChain->workloadId` like RPCS3, then clear the 0x80-byte job guard
+    /// and store its reset counters, SPU request count, auto-reset flag and
+    /// job-chain pointer. This minimal model does not run job chains or guards.
+    fn hle_cell_spurs_job_guard_initialize(&mut self) -> Result<()> {
+        const WHAT: &str = "cellSpursJobGuardInitialize";
+        let job_chain = self.gpr[3] as u32 as u64;
+        let job_guard = self.gpr[4] as u32 as u64;
+        let notify_count = self.gpr[5] as u32;
+        let request_spu_count = self.gpr[6] as u32 as u8;
+        let auto_reset = self.gpr[7] as u32 as u8;
+        if job_chain == 0 || job_guard == 0 {
+            self.hle_err(CELL_SPURS_JOB_ERROR_NULL_POINTER);
+            return Ok(());
+        }
+        if job_chain % 128 != 0 || job_guard % 128 != 0 {
+            self.hle_err(CELL_SPURS_JOB_ERROR_ALIGN);
+            return Ok(());
+        }
+        if !self.hle_range_mapped(job_chain, CELL_SPURS_JOB_CHAIN_SIZE) {
+            return Err(Error::Execution(format!(
+                "HLE {WHAT}: job chain at {job_chain:#x} is not mapped"
+            )));
+        }
+        let workload_id = self.memory.read_u32(job_chain + 0x74)?;
+        if workload_id >= CELL_SPURS_MAX_WORKLOAD2 {
+            self.hle_err(CELL_SPURS_JOB_ERROR_INVAL);
+            return Ok(());
+        }
+        if !self.hle_range_mapped(job_guard, CELL_SPURS_JOB_GUARD_SIZE) {
+            return Err(Error::Execution(format!(
+                "HLE {WHAT}: job guard at {job_guard:#x} is not mapped"
+            )));
+        }
+        self.memory
+            .write_bytes(job_guard, &[0u8; CELL_SPURS_JOB_GUARD_SIZE as usize])?;
+        // RPCS3 CellSpursJobGuard layout: ncount0 0x00, ncount1 0x04,
+        // jobChain 0x08 (the header's 0x0C comment is off by one field),
+        // requestSpuCount 0x10, autoReset 0x20, zero 0x30.
+        self.memory.write_u32(job_guard + 0x00, notify_count)?;
+        self.memory.write_u32(job_guard + 0x04, notify_count)?;
+        self.memory.write_u32(job_guard + 0x08, job_chain as u32)?;
+        self.memory.write_u32(job_guard + 0x10, u32::from(request_spu_count))?;
+        self.memory.write_u32(job_guard + 0x20, u32::from(auto_reset))?;
+        self.memory.write_u32(job_guard + 0x30, 0)?;
         self.gpr[3] = 0;
         Ok(())
     }

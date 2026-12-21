@@ -61,46 +61,50 @@ Main folders:
 
 ### Current state (2026-12-20)
 
-- The 2026-12-19 and 2026-12-20 PS3 work (modified source and docs plus the new
-  `crates/tombox-ps3/src/imports.rs`, `crates/tombox-ps3/src/spu.rs` and this
-  `AI_README.md`) is committed together with the `cellGcmAddressToOffset` task
-  on `master`. Never run `git checkout`, `git reset`, `git clean` or any command
-  that discards uncommitted changes.
-- With the disc attached, the real GTA IV EBOOT runs to **70,639,516
+- The 2026-12-19 and 2026-12-20 PS3 work (source, tests, docs and this
+  `AI_README.md`) is committed on `master`. Never run `git checkout`,
+  `git reset`, `git clean` or any command that discards uncommitted changes.
+- With the disc attached, the real GTA IV EBOOT runs to **70,639,533
   instructions** and stops loudly at the next unimplemented import:
   - Library: `cellSpurs`
-  - NID: `0x68aaeba9` (`cellSpursJobGuardInitialize`)
-  - Stub: `0xe76e8c`, HLE PC: `0x3f01024c`, LR: `0xa0a774`
-  - r3 = `0x40087a00` (job guard pointer), r4 = `0x4008c080`, r5 = 1, r6 = 0,
-    r7 = 1, r8 = 4, r9 = `0x7ffef950`, r10 = 5, r11 = 5, r12 = `0x3f000498`,
+  - NID: `0x00af2519` (`cellSpursJobGuardReset`)
+  - Stub: `0xe76d2c`, HLE PC: `0x3f010220`, LR: `0xa0a72c`
+  - r3 = `0x4008c080` (job guard pointer), r4 = `0x4008c080`, r5 = 0, r6 = 0,
+    r7 = 1, r8 = 4, r9 = `0x7ffef950`, r10 = 5, r11 = 5, r12 = `0x3f000440`,
     r29 = 0.
-- The next task is to implement minimal `cellSpursJobGuardInitialize` support,
-  add tests and docs, then rerun the real EBOOT to find the next blocker. The
-  NID is only promoted in `imports.rs` (`NID_CELL_SPURS_JOB_GUARD_INITIALIZE`,
-  named `cellSpursJobGuardInitialize` in `nid_name`), with no handler and no
-  dispatch arm.
+- The next task is to implement minimal `cellSpursJobGuardReset` support, add
+  tests and docs, then rerun the real EBOOT to find the next blocker. The NID
+  is only promoted in `imports.rs` (`NID_CELL_SPURS_JOB_GUARD_RESET`, named
+  `cellSpursJobGuardReset` in `nid_name`), with no handler and no dispatch arm.
 - Everything before that stop is implemented and tested, up to and including
-  `cellGcmSys` `cellGcmAddressToOffset` (NID `0x21ac3697`): it maps local-memory
-  addresses and recorded 1 MiB EA-to-IO pages to RSX offsets, returns
-  `CELL_GCM_ERROR_FAILURE` (`0x802100ff`) before output-pointer checks for
-  unmapped/out-of-range pages, and fails loudly before GCM init or for a
-  null/unmapped output pointer on the success path. The real EBOOT called it at
-  70,575,982 instructions with address `0xc0b08000` and output pointer
-  `0x40087604`; it wrote offset `0x00b08000`, returned 0, and execution continued
-  63,534 instructions to the `cellSpursJobGuardInitialize` stop. The README,
-  `CLAUDE.md`, `docs/ARCHITECTURE.md`, `docs/COMPATIBILITY.md` and
-  `docs/GTA_IV_ANALYSIS.md` describe the full list.
+  `cellSpursJobGuardInitialize` (NID `0x68aaeba9`): it validates the job-chain
+  and job-guard pointers (null -> `CELL_SPURS_JOB_ERROR_NULL_POINTER`
+  `0x80410a11`, non-128-byte alignment -> `CELL_SPURS_JOB_ERROR_ALIGN`
+  `0x80410a10`, mapped job chain `workloadId` at +0x74 >= 32 ->
+  `CELL_SPURS_JOB_ERROR_INVAL` `0x80410a02`), then clears the mapped 0x80-byte
+  job guard and writes `ncount0`/`ncount1` = notifyCount at +0x00/+0x04,
+  `jobChain` at +0x08, `requestSpuCount` at +0x10, `autoReset` at +0x20 and
+  `zero` at +0x30, returning 0; errors leave the guard untouched and unmapped
+  or partially mapped job chain/guard fails loudly. The real EBOOT called it at
+  70,639,516 instructions with job chain pointer `0x40087a00`, job guard
+  pointer `0x4008c080`, notifyCount 1, requestSpuCount 0 and autoReset 1; it
+  returned 0 and execution continued 17 instructions to the
+  `cellSpursJobGuardReset` stop. Before that, `cellGcmSys`
+  `cellGcmAddressToOffset` (NID `0x21ac3697`) succeeded at 70,575,982
+  instructions. The README, `CLAUDE.md`, `docs/ARCHITECTURE.md`,
+  `docs/COMPATIBILITY.md` and `docs/GTA_IV_ANALYSIS.md` describe the full list.
 
 ### Research notes for the next blocker
 
-These notes are a starting point for `cellSpursJobGuardInitialize`; check RPCS3
+These notes are a starting point for `cellSpursJobGuardReset`; check RPCS3
 `cellSpurs.cpp`/`cellSpurs.h` and ps3ida `fnids.idh` before coding.
 
-- NID `0x68aaeba9` maps to `cellSpurs` `cellSpursJobGuardInitialize` (named in
-  `imports.rs` as `NID_CELL_SPURS_JOB_GUARD_INITIALIZE`; no handler yet).
-- Observed call: stub `0xe76e8c`, HLE PC `0x3f01024c`, LR `0xa0a774`;
-  r3 = `0x40087a00`, r4 = `0x4008c080`, r5 = 1, r6 = 0, r7 = 1, r8 = 4,
-  r9 = `0x7ffef950`, r10 = 5, r11 = 5, r12 = `0x3f000498`, r29 = 0.
+- NID `0x00af2519` maps to `cellSpurs` `cellSpursJobGuardReset` (named in
+  `imports.rs` as `NID_CELL_SPURS_JOB_GUARD_RESET`; no handler yet).
+- Observed call: stub `0xe76d2c`, HLE PC `0x3f010220`, LR `0xa0a72c`;
+  r3 = `0x4008c080` (job guard pointer), r4 = `0x4008c080`, r5 = 0, r6 = 0,
+  r7 = 1, r8 = 4, r9 = `0x7ffef950`, r10 = 5, r11 = 5, r12 = `0x3f000440`,
+  r29 = 0.
 - Follow the project rules: low 32 bits of r3-r argument registers are the
   parameters and high bits are ignored; a null or unmapped pointer where the
   API has no error code should fail loudly with `Error::Execution`; add the
@@ -219,7 +223,7 @@ rm -f /tmp/playbox-eboot.bin /tmp/playbox-*.log
 ```
 
 The run currently stops with exit code 1 at `cellSpurs`
-`cellSpursJobGuardInitialize` after 70,639,516 instructions. The preflight check is:
+`cellSpursJobGuardReset` after 70,639,533 instructions. The preflight check is:
 
 ```bash
 target/release/ps3-boot.exe "$ISO" --dkey "$DKEY"
@@ -279,9 +283,10 @@ Rules for commits:
   `git pull --rebase origin master`, resolve conflicts, rerun the checks and
   push again. Never force-push `master` and never push to `upstream`.
 - **The 2026-12-19/2026-12-20 PS3 work** (`imports.rs`, `spu.rs`, modified
-  source and docs) was committed together with the `cellGcmAddressToOffset`
-  task and this `AI_README.md`. Keep the working tree clean before starting the
-  next task and never discard uncommitted changes.
+  source and docs) is committed on `master` together with the
+  `cellGcmAddressToOffset` and `cellSpursJobGuardInitialize` tasks and this
+  `AI_README.md`. Keep the working tree clean before starting the next task
+  and never discard uncommitted changes.
 
 ## How to publish a release
 

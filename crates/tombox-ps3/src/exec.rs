@@ -31,9 +31,9 @@
 //! (`cellFsStat`/`cellFsOpen`/`cellFsLseek`/`cellFsRead` with a root/
 //! device-root VFS and read-only `/dev_bdvd` descriptors from an attached
 //! disc), a minimal `cellSpurs` subset
-//! (attribute/initialize, job-chain attribute/create, taskset create,
-//! event-flag initialize/attach/set/wait/try-wait, task LS patterns and
-//! create-task execution on the SPU interpreter) and all 38 public `cellSync`
+//! (attribute/initialize, job-chain attribute/create, job-guard initialize,
+//! taskset create, event-flag initialize/attach/set/wait/try-wait, task LS
+//! patterns and create-task execution on the SPU interpreter) and all 38 public `cellSync`
 //! exports plus the four hidden `_cellSyncLFQueue...2` NIDs (LFQueue ANY2ANY
 //! low-level push/pop is implemented and fails loudly only when it would
 //! block; blocking waits and waiter callbacks fail loudly); any other import
@@ -199,6 +199,7 @@ mod tests {
         NID_CELL_SYNC_RWM_TRY_WRITE, NID_CELL_SYNC_RWM_WRITE, NID_CELL_SYSMODULE_IS_LOADED,
         NID_CELL_SPURS_EVENT_FLAG_INITIALIZE, NID_CELL_SPURS_EVENT_FLAG_SET,
         NID_CELL_SPURS_EVENT_FLAG_TRY_WAIT, NID_CELL_SPURS_EVENT_FLAG_WAIT,
+        NID_CELL_SPURS_JOB_GUARD_INITIALIZE,
         NID_CELL_SYSUTIL_REGISTER_CALLBACK, NID_CELL_SYSUTIL_VIDEO_OUT_GET_STATE,
         NID_CELL_SYSUTIL_VIDEO_OUT_GET_RESOLUTION,
         NID_CELL_SYSUTIL_VIDEO_OUT_GET_RESOLUTION_AVAILABILITY,
@@ -7229,6 +7230,193 @@ mod tests {
         let err = cpu.run(5000).unwrap_err();
         assert!(matches!(err, Error::Unsupported(_)), "{err}");
         assert!(err.to_string().contains("cellSpursEventFlagWait"), "{err}");
+    }
+
+    const JOB_GUARD_CHAIN_ADDR: u64 = 0x11500;
+    const JOB_GUARD_ADDR: u64 = 0x11700;
+
+    fn job_guard_call_elf(
+        job_chain: u64,
+        job_guard: u64,
+        notify_count: u64,
+        request_spu_count: u64,
+        auto_reset: u64,
+    ) -> Vec<u8> {
+        let mut code = Vec::new();
+        for (reg, raw) in [
+            (3u32, job_chain),
+            (4, job_guard),
+            (5, notify_count),
+            (6, request_spu_count),
+            (7, auto_reset),
+        ] {
+            push_load_i64(&mut code, reg, raw as i64);
+        }
+        call_import(&mut code, 0);
+        exit_r3(&mut code);
+        prx_process_elf(&code, "cellSpurs", &[NID_CELL_SPURS_JOB_GUARD_INITIALIZE])
+    }
+
+    #[test]
+    fn hle_cell_spurs_job_guard_initialize_records_guard_fields() {
+        assert_eq!(
+            crate::imports::nid_name(
+                crate::imports::CELL_SPURS,
+                NID_CELL_SPURS_JOB_GUARD_INITIALIZE
+            ),
+            Some("cellSpursJobGuardInitialize")
+        );
+        assert_eq!(
+            crate::imports::nid_name(
+                crate::imports::CELL_SPURS,
+                crate::imports::NID_CELL_SPURS_JOB_GUARD_RESET
+            ),
+            Some("cellSpursJobGuardReset")
+        );
+        let chain = JOB_GUARD_CHAIN_ADDR as u32;
+        let guard = JOB_GUARD_ADDR as u32;
+        let canary = JOB_GUARD_ADDR + 0x80;
+        let mut code = Vec::new();
+        // High 32 bits are ignored for r3-r5; only the low 8 bits of r6/r7
+        // are used for requestSpuCount/autoReset.
+        for (reg, raw) in [
+            (3u32, (0x7abc_def0u64 << 32) | u64::from(chain)),
+            (4, (0x1234_5678u64 << 32) | u64::from(guard)),
+            (5, 0xdead_beef_1234_5678u64),
+            (6, 0x7abc_def0_0000_0103u64),
+            (7, 0xffff_ffff_0000_0001u64),
+        ] {
+            push_load_i64(&mut code, reg, raw as i64);
+        }
+        call_import(&mut code, 0); // cellSpursJobGuardInitialize
+        load_imm(&mut code, 10, PRX_OUT_ADDR as u32);
+        code.push(std(3, 0, 10)); // save full 64-bit r3 return
+        exit_r3(&mut code);
+        let elf = prx_process_elf(
+            &code,
+            "cellSpurs",
+            &[NID_CELL_SPURS_JOB_GUARD_INITIALIZE],
+        );
+        let (mut cpu, _) = load_executable(&elf).unwrap();
+        // 0x1f is the largest workload id accepted for a job guard.
+        cpu.memory
+            .write_u32(JOB_GUARD_CHAIN_ADDR + 0x74, 0x1f)
+            .unwrap();
+        cpu.memory.write_bytes(JOB_GUARD_ADDR, &[0xff; 0x80]).unwrap();
+        cpu.memory.write_bytes(canary, &[0xaa; 4]).unwrap();
+        cpu.run(3000).unwrap();
+        assert_eq!(cpu.lv2.exit_code, Some(0));
+        assert_eq!(cpu.memory.read_u64(PRX_OUT_ADDR).unwrap(), 0);
+
+        let mut expected = [0u8; 0x80];
+        expected[0x00..0x04].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+        expected[0x04..0x08].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+        expected[0x08..0x0c].copy_from_slice(&chain.to_be_bytes());
+        expected[0x10..0x14].copy_from_slice(&3u32.to_be_bytes());
+        expected[0x20..0x24].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(
+            cpu.memory.read_bytes(JOB_GUARD_ADDR, 0x80).unwrap(),
+            expected
+        );
+        assert_eq!(cpu.memory.read_bytes(canary, 4).unwrap(), [0xaa; 4]);
+        assert_eq!(
+            cpu.memory
+                .read_u32(JOB_GUARD_CHAIN_ADDR + 0x74)
+                .unwrap(),
+            0x1f
+        );
+    }
+
+    #[test]
+    fn hle_cell_spurs_job_guard_initialize_validates_order_and_state() {
+        let run = |job_chain: u32, job_guard: u32, workload_id: u32| {
+            let elf = job_guard_call_elf(
+                u64::from(job_chain),
+                u64::from(job_guard),
+                5,
+                6,
+                7,
+            );
+            let (mut cpu, _) = load_executable(&elf).unwrap();
+            cpu.memory
+                .write_u32(JOB_GUARD_CHAIN_ADDR + 0x74, workload_id)
+                .unwrap();
+            cpu.memory.write_bytes(JOB_GUARD_ADDR, &[0x5a; 0x80]).unwrap();
+            cpu.run(3000).unwrap();
+            (cpu.lv2.exit_code.unwrap(), cpu)
+        };
+        let chain = JOB_GUARD_CHAIN_ADDR as u32;
+        let guard = JOB_GUARD_ADDR as u32;
+        for (job_chain, job_guard, workload_id, expected) in [
+            (0, guard, 0, 0x8041_0a11u32),             // null job chain
+            (chain, 0, 0, 0x8041_0a11),                // null job guard
+            (0, guard + 4, 0, 0x8041_0a11),            // null beats alignment
+            (chain + 4, guard, 0, 0x8041_0a10),        // misaligned chain
+            (chain, guard + 4, 0, 0x8041_0a10),        // misaligned guard
+            (chain, guard, 32, 0x8041_0a02),           // first invalid workload id
+            (chain, guard, 0xffff_ffff, 0x8041_0a02),  // max u32 invalid
+            // The workload id is validated before jobGuard is accessed, so an
+            // unmapped guard still returns INVAL rather than failing loudly.
+            (chain, 0x3000_0000, 32, 0x8041_0a02),
+        ] {
+            let (exit, cpu) = run(job_chain, job_guard, workload_id);
+            assert_eq!(
+                exit,
+                expected as i32,
+                "exit for chain={job_chain:#x} guard={job_guard:#x} workload={workload_id:#x}"
+            );
+            assert_eq!(
+                cpu.memory.read_bytes(JOB_GUARD_ADDR, 0x80).unwrap(),
+                [0x5a; 0x80],
+                "invalid call must not modify the job guard"
+            );
+        }
+    }
+
+    #[test]
+    fn hle_cell_spurs_job_guard_initialize_unmapped_pointers_fail_loudly() {
+        // Unmapped job chain fails loudly before touching the mapped guard.
+        let elf = job_guard_call_elf(0x3000_0000, JOB_GUARD_ADDR, 1, 2, 3);
+        let (mut cpu, _) = load_executable(&elf).unwrap();
+        cpu.memory.write_bytes(JOB_GUARD_ADDR, &[0x5a; 0x80]).unwrap();
+        let err = cpu.run(3000).unwrap_err();
+        assert!(matches!(err, Error::Execution(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("cellSpursJobGuardInitialize"), "{msg}");
+        assert!(msg.contains("job chain at 0x30000000 is not mapped"), "{msg}");
+        assert_eq!(
+            cpu.memory.read_bytes(JOB_GUARD_ADDR, 0x80).unwrap(),
+            [0x5a; 0x80]
+        );
+
+        // An aligned job chain whose 0x110-byte structure crosses the end of
+        // the mapped page fails loudly as a partially mapped job chain.
+        let elf = job_guard_call_elf(0x11f00, JOB_GUARD_ADDR, 1, 2, 3);
+        let (mut cpu, _) = load_executable(&elf).unwrap();
+        let err = cpu.run(3000).unwrap_err();
+        assert!(matches!(err, Error::Execution(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("cellSpursJobGuardInitialize"), "{msg}");
+        assert!(msg.contains("job chain at 0x11f00 is not mapped"), "{msg}");
+
+        // A mapped job chain with a valid workload id and an unmapped job
+        // guard fails loudly without modifying the job chain.
+        let elf = job_guard_call_elf(JOB_GUARD_CHAIN_ADDR, 0x3000_0000, 1, 2, 3);
+        let (mut cpu, _) = load_executable(&elf).unwrap();
+        cpu.memory
+            .write_u32(JOB_GUARD_CHAIN_ADDR + 0x74, 7)
+            .unwrap();
+        let err = cpu.run(3000).unwrap_err();
+        assert!(matches!(err, Error::Execution(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("cellSpursJobGuardInitialize"), "{msg}");
+        assert!(msg.contains("job guard at 0x30000000 is not mapped"), "{msg}");
+        assert_eq!(
+            cpu.memory
+                .read_u32(JOB_GUARD_CHAIN_ADDR + 0x74)
+                .unwrap(),
+            7
+        );
     }
 
     #[test]

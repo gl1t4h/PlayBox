@@ -113,9 +113,12 @@ pub const NID_CELL_SPURS_EVENT_FLAG_INITIALIZE: u32 = 0x5ef9_6465;
 pub const NID_CELL_SPURS_EVENT_FLAG_ATTACH_LV2_EVENT_QUEUE: u32 = 0x8763_0976;
 pub const NID_CELL_SPURS_TASK_GET_READ_ONLY_AREA_PATTERN: u32 = 0x7cb3_3c2e;
 pub const NID_CELL_SPURS_TASK_GET_CONTEXT_SAVE_AREA_SIZE: u32 = 0x9034_e538;
-/// Next GTA IV `cellSpurs` import after `cellGcmAddressToOffset`
-/// (`cellSpursJobGuardInitialize`, named only; no handler).
+/// GTA IV `cellSpurs` import after `cellGcmAddressToOffset`
+/// (`cellSpursJobGuardInitialize`).
 pub const NID_CELL_SPURS_JOB_GUARD_INITIALIZE: u32 = 0x68aa_eba9;
+/// Next GTA IV `cellSpurs` import after `cellSpursJobGuardInitialize`
+/// (`cellSpursJobGuardReset`, named only; no handler).
+pub const NID_CELL_SPURS_JOB_GUARD_RESET: u32 = 0x00af_2519;
 pub const NID_CELL_SPURS_TASK_GENERATE_LS_PATTERN: u32 = 0x9197_915f;
 pub const NID_CELL_SPURS_CREATE_TASK: u32 = 0xbeb6_00ac;
 pub const NID_CELL_SPURS_EVENT_FLAG_WAIT: u32 = 0x3735_23d4;
@@ -242,7 +245,7 @@ pub fn nid_name(library: &str, nid: u32) -> Option<&'static str> {
             _ => None,
         },
         CELL_SPURS => match nid {
-            0x00af_2519 => Some("cellSpursJobGuardReset"),
+            NID_CELL_SPURS_JOB_GUARD_RESET => Some("cellSpursJobGuardReset"),
             0x039d_70b7 => Some("cellSpursQueueDetachLv2EventQueue"),
             NID_CELL_SPURS_ATTRIBUTE_SET_NAME_PREFIX => Some("cellSpursAttributeSetNamePrefix"),
             0x082b_fb09 => Some("_cellSpursQueueInitialize"),

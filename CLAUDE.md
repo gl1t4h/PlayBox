@@ -56,7 +56,7 @@ PS3 port.
   parsing/binding (`imports.rs`: `PT_PROC_PRX_PARAM` / `sys_proc_prx_param`
   libstub records, NID names, HLE descriptor layout; 15 libraries / 194
   imports on the GTA IV EBOOT; malformed tables fail loudly), fail-loud boot
-  preflight. 240 unit tests and 4 integration tests pass.
+  preflight. 243 unit tests and 4 integration tests pass.
 - `ps3-inspect` (`--dkey`, `--rpf`, `--rpf-extract`, `--extract`, `--eboot`),
   `ps3-boot` (`--dkey`) and `ps3-run` (plain ELF or SELF) binaries.
 - `crates/tombox-launcher`: Windows launcher (`playbox-launcher.exe`, eframe
@@ -122,10 +122,23 @@ PS3 port.
   page outside the table returns `CELL_GCM_ERROR_FAILURE` `0x802100ff` without
   writing `*offset` and before output-pointer checks; on success writes the
   big-endian u32 offset, returns 0; a null or unmapped 4-byte output range on
-  the success path fails loudly; no RSX IO space or consumer), `cellVideoOutSetGamma`,
+  the success path fails loudly; no RSX IO space or consumer),
+  `cellSpursJobGuardInitialize` (RPCS3 `error_code
+  cellSpursJobGuardInitialize(CellSpursJobChain *jobChain, CellSpursJobGuard
+  *jobGuard, u32 notifyCount, u8 requestSpuCount, u8 autoReset)`: low 32 bits of
+  r3-r5 are jobChain/jobGuard/notifyCount and low 8 bits of r6/r7 are
+  requestSpuCount/autoReset, high bits ignored; null jobChain or jobGuard ->
+  `CELL_SPURS_JOB_ERROR_NULL_POINTER` `0x80410a11`, either pointer not
+  128-byte aligned -> `CELL_SPURS_JOB_ERROR_ALIGN` `0x80410a10`, then a mapped
+  0x110-byte job chain is checked and `workloadId` at +0x74 >= 32 ->
+  `CELL_SPURS_JOB_ERROR_INVAL` `0x80410a02`; success zeroes the mapped
+  0x80-byte job guard and writes `ncount0` +0x00 and `ncount1` +0x04 =
+  notifyCount, `jobChain` +0x08, `requestSpuCount` +0x10 and `autoReset` +0x20
+  as u32, `zero` +0x30 = 0 and returns 0; errors leave the guard untouched;
+  unmapped/partially mapped jobChain or jobGuard fails loudly), `cellVideoOutSetGamma`,
   a `cellSpurs` subset (`_cellSpursAttributeInitialize`, name prefix, thread
   group type, `cellSpursInitializeWithAttribute`, job-chain attribute
-  initialize/halt-on-error/create, taskset create, event-flag
+  initialize/halt-on-error/create, job-guard initialize, taskset create, event-flag
   initialize/attach/wait/try-wait, task LS-pattern, and `cellSpursCreateTask`
   which builds the task from its `TaskInfo` and ELF and runs it on the SPU
   interpreter in `spu.rs` until it blocks or exits; the interpreter has a
@@ -164,7 +177,7 @@ PS3 port.
   and TOC r2 0x113b270, binds 15 libraries / 194 PRX imports (PT_PROC_PRX_PARAM
   libstub) to HLE descriptors and sets PS3 process-entry registers/PT_TLS.
   `ps3-boot --dkey` passes preflight (exit 0). `ps3-run <eboot> --disc <iso>
-  --dkey <spec> --max-steps 100000000` reaches 70,639,516 instructions: TLS, lwmutex, module load/unload,
+  --dkey <spec> --max-steps 100000000` reaches 70,639,533 instructions: TLS, lwmutex, module load/unload,
   gamma, priority, user memory size, a 208 MiB `sys_memory_allocate`
   (`0x40000000`, flags `0x400`), two `cellSpurs` set-up sequences, VMX/lvx code,
   single-precision FP estimates, `sys_spu_initialize`, the `cellSpurs` job-chain
@@ -230,11 +243,18 @@ PS3 port.
   r6=`0x40087980`, r7=`0x40087940`, r8=`0x40087940`, r9=`0x40087600`,
   r10=`0x40087980`, r11=`0x40087600`, r12=`0x3f000240`, r29=`0x400000`) now
   returns 0 and writes local offset `0x00b08000` to `0x40087604`. Execution
-  continues 63,534 instructions to 70,639,516 and stops loudly at the
-  unimplemented `cellSpurs` `cellSpursJobGuardInitialize` import (NID
+  continues 63,534 instructions to 70,639,516, where
+  `cellSpursJobGuardInitialize(0x40087a00, 0x4008c080, 1, 0, 1)` (NID
   `0x68aaeba9`, stub `0xe76e8c`, HLE PC `0x3f01024c`, LR `0xa0a774`;
-  r3=`0x40087a00` job guard pointer, r4=`0x4008c080`, r5=1, r6=0, r7=1, r8=4,
-  r9=`0x7ffef950`, r10=5, r11=5, r12=`0x3f000498`, r29=0), exit 1.
+  r3=`0x40087a00` job chain pointer, r4=`0x4008c080` job guard pointer, r5=1
+  notifyCount, r6=0 requestSpuCount, r7=1 autoReset, r8=4, r9=`0x7ffef950`,
+  r10=5, r11=5, r12=`0x3f000498`, r29=0) is accepted: the 0x80-byte job guard is
+  cleared and filled and r3 returns 0. Execution continues 17 instructions to
+  70,639,533 and stops loudly at the unimplemented `cellSpurs`
+  `cellSpursJobGuardReset` import (NID `0x00af2519`, stub `0xe76d2c`, HLE PC
+  `0x3f010220`, LR `0xa0a72c`; r3=`0x4008c080` job guard pointer,
+  r4=`0x4008c080`, r5=0, r6=0, r7=1, r8=4, r9=`0x7ffef950`, r10=5, r11=5,
+  r12=`0x3f000440`, r29=0), exit 1.
   Without the disc key the preflight still reports 2 blockers. Rule 4
   allows decryption for local use; decrypted game files are never committed or
   published.
@@ -269,10 +289,10 @@ PS3 port.
    `cellVideoOutGetResolutionAvailability` returns 1 for the modeled primary
    720p 16:9 mode at 70,487,443 instructions, `cellGcmSetFlipMode(2)` records
    `requested_vsync=true` at 70,487,535 instructions, `cellGcmSetDisplayBuffer`
-   records display buffer 0 at 70,516,424 instructions, `cellVideoOutConfigure(0, 0x7ffefa28, 0, 1)` at 70,516,511 instructions no longer stops execution, `cellGcmAddressToOffset(0xc0b08000, 0x40087604)` succeeds at 70,575,982 instructions (returns 0 and writes offset `0x00b08000`), and the EBOOT now stops
-   after 70,639,516 instructions at `cellSpurs` `cellSpursJobGuardInitialize`
-   (NID `0x68aaeba9`, stub `0xe76e8c`, HLE PC `0x3f01024c`). Implement
-   `cellSysutilCheckCallback`/callback delivery, `cellSpursJobGuardInitialize`, the remaining `cellGcmSys`
+   records display buffer 0 at 70,516,424 instructions, `cellVideoOutConfigure(0, 0x7ffefa28, 0, 1)` at 70,516,511 instructions no longer stops execution, `cellGcmAddressToOffset(0xc0b08000, 0x40087604)` succeeds at 70,575,982 instructions (returns 0 and writes offset `0x00b08000`), `cellSpursJobGuardInitialize(0x40087a00, 0x4008c080, 1, 0, 1)` succeeds at 70,639,516 instructions (clears/fills the 0x80-byte job guard and returns 0), and the EBOOT now stops
+   after 70,639,533 instructions at `cellSpurs` `cellSpursJobGuardReset`
+   (NID `0x00af2519`, stub `0xe76d2c`, HLE PC `0x3f010220`). Implement
+   `cellSysutilCheckCallback`/callback delivery, `cellSpursJobGuardReset`, the remaining `cellGcmSys`
    path (report addresses, main-memory RSX I/O space/address translation/
    unmap, command-buffer overflow callback) and the
    needed `sys_fs` close imports,

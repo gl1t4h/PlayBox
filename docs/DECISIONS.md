@@ -2644,3 +2644,100 @@ HLE PC `0x3f01024c`, LR `0xa0a774`). Docs updated: `README.md`, `CLAUDE.md`,
 `docs/GTA_IV_ANALYSIS.md`, `docs/PS3_RESEARCH.md` (section 8s),
 `crates/tombox-ps3/src/boot.rs` preflight wording, `installer/notice.rtf` and
 `docs/DEVELOPMENT_LOG.md`.
+
+---
+
+## PS3-ADR-039 - minimal cellSpurs cellSpursJobGuardInitialize
+
+**Date:** 2026-12-20
+
+**Problem.** After `cellGcmSys` `cellGcmAddressToOffset` is accepted at
+70,575,982 instructions, the real GTA IV EBOOT continues 63,534 instructions to
+70,639,516 and calls `cellSpursJobGuardInitialize(0x40087a00, 0x4008c080, 1, 0,
+1)` (NID `0x68aaeba9`, stub `0xe76e8c`, HLE PC `0x3f01024c`, LR `0xa0a774`;
+r3=`0x40087a00` job chain pointer, r4=`0x4008c080` job guard pointer, r5=1
+notifyCount, r6=0 requestSpuCount, r7=1 autoReset, r8=4, r9=`0x7ffef950`,
+r10=5, r11=5, r12=`0x3f000498`, r29=0). The call must validate the job chain
+and initialize the 0x80-byte job guard and return 0 without running job chains
+or guards.
+
+**Evidence.** ps3ida `fnids.idh` and RPCS3 `cellSpurs.cpp` map NID `0x68aaeba9`
+to `cellSpurs` `cellSpursJobGuardInitialize`. RPCS3 implements `error_code
+cellSpursJobGuardInitialize(vm::ptr<CellSpursJobChain> jobChain,
+vm::ptr<CellSpursJobGuard> jobGuard, u32 notifyCount, u8 requestSpuCount, u8
+autoReset)`: null jobChain or jobGuard returns
+`CELL_SPURS_JOB_ERROR_NULL_POINTER` `0x80410a11`; either pointer not 128-byte
+aligned (both structs are `alignas(128)` in `cellSpurs.h`) returns
+`CELL_SPURS_JOB_ERROR_ALIGN` `0x80410a10`; `jobChain->workloadId >=
+CELL_SPURS_MAX_WORKLOAD2` (32) returns `CELL_SPURS_JOB_ERROR_INVAL`
+`0x80410a02`; otherwise it zeroes the job guard and writes `ncount0` at +0x00
+and `ncount1` at +0x04 = notifyCount, `jobChain` at +0x08,
+`requestSpuCount` at +0x10, `autoReset` at +0x20 and `zero` at +0x30 = 0.
+The `cellSpurs.h` comment places `jobChain` at 0x0C, but the field order puts
+it at +0x08 after the two counters and before `unk0` at +0x0C. `workloadId`
+is at +0x74 in the 0x110-byte job chain. The real EBOOT call at 70,639,516
+succeeds and execution continues 17 instructions to 70,639,533 where it stops
+at `cellSpurs` NID `0x00af2519` (`cellSpursJobGuardReset`, stub `0xe76d2c`,
+HLE PC `0x3f010220`, LR `0xa0a72c`; r3=`0x4008c080` job guard pointer,
+r4=`0x4008c080`, r5=0, r6=0, r7=1, r8=4, r9=`0x7ffef950`, r10=5, r11=5,
+r12=`0x3f000440`, r29=0; exit 1).
+
+**Decision.** Add `hle_cell_spurs_job_guard_initialize`, constants
+`CELL_SPURS_JOB_GUARD_SIZE = 0x80` and `CELL_SPURS_MAX_WORKLOAD2 = 32`, and a
+dispatch arm for `cellSpurs` NID `0x68aaeba9`. Use the low 32 bits of r3-r5 as
+jobChain, jobGuard and notifyCount and the low 8 bits of r6/r7 as
+requestSpuCount and autoReset, ignoring high bits. Validate in this order:
+null jobChain or jobGuard -> `CELL_SPURS_JOB_ERROR_NULL_POINTER`; either
+pointer not 128-byte aligned -> `CELL_SPURS_JOB_ERROR_ALIGN`; require a mapped
+0x110-byte job chain (else loud `Error::Execution` naming the job chain), read
+`workloadId` at +0x74 and return `CELL_SPURS_JOB_ERROR_INVAL` when `>= 32`
+before touching the guard; require a mapped 0x80-byte job guard (else loud
+`Error::Execution` naming the job guard). On success zero the 0x80-byte guard,
+write the six fields at +0x00/+0x04/+0x08/+0x10/+0x20/+0x30 and return 0 in
+r3. Leave the guard untouched on every error. Do not model job execution.
+`imports.rs` marks NID `0x68aaeba9` implemented and promotes the next blocker
+to `pub const NID_CELL_SPURS_JOB_GUARD_RESET: u32 = 0x00af_2519`, naming it
+`cellSpursJobGuardReset` in `nid_name` (no handler).
+
+**Rejected.** Option 1: model job-chain execution, SPU job scheduling or guard
+notifications (no job runtime exists and the real call only initializes the
+structure). Option 2: write `jobChain` at +0x0C from the header comment
+(RPCS3's actual field layout and the real call use +0x08). Option 3: validate
+alignment before null (RPCS3 returns `NULL_POINTER` for a null pointer first).
+Option 4: check the guard mapping before reading `workloadId` (RPCS3 checks
+`workloadId` before touching the guard, so an invalid workloadId with an
+unmapped guard returns `INVAL`; this model keeps that order). Option 5:
+validate and write the guard field-by-field before mapping checks (would leak
+partial writes on errors; all validation happens first). Option 6: implement
+`cellSpursJobGuardReset` in this change (out of scope; only name the next
+blocker).
+
+**Risks / limits.** The job guard is plain guest memory with no consumer; no
+SPU job runs are scheduled and no guard notification/reset behavior exists.
+The 0x110-byte job chain and 0x80-byte job guard sizes and field offsets are
+modeled from RPCS3, not from runtime type information. The guard is not
+validated for pre-existing contents beyond being mapped. The real EBOOT now
+stops at `cellSpursJobGuardReset`; it does not proceed past that import.
+
+**Tests.** Three new `exec::tests` tests:
+`hle_cell_spurs_job_guard_initialize_records_guard_fields` (asserts NID names
+for `cellSpursJobGuardInitialize` and next blocker `cellSpursJobGuardReset`,
+high-bit masking of r3-r7, u8 truncation of r6/r7, full 0x80-byte guard
+zeroing and field values, canary after the guard, workloadId 0x1f accepted),
+`hle_cell_spurs_job_guard_initialize_validates_order_and_state` (null
+jobChain/jobGuard, null before alignment, misaligned chain/guard, workloadId
+32 and 0xffffffff, unmapped guard with workloadId 32 still returns INVAL, and
+the guard stays unchanged on every error) and
+`hle_cell_spurs_job_guard_initialize_unmapped_pointers_fail_loudly` (unmapped
+and cross-page job chain, and unmapped job guard with mapped chain and valid
+workloadId fail loudly without changing mapped state). `cargo test --release
+--locked -p tombox-ps3` passes (243 unit tests and 4 integration tests). Real
+EBOOT: `cellSpursJobGuardInitialize(0x40087a00, 0x4008c080, 1, 0, 1)` at
+70,639,516 instructions is accepted (returns 0); execution continues 17
+instructions to 70,639,533 and stops loudly at `cellSpurs`
+`cellSpursJobGuardReset` (NID `0x00af2519`, stub `0xe76d2c`, HLE PC
+`0x3f010220`, LR `0xa0a72c`). Docs updated: `README.md`, `CLAUDE.md`,
+`docs/COMPATIBILITY.md`, `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`,
+`docs/GTA_IV_ANALYSIS.md`, `docs/PS3_RESEARCH.md` (section 8t),
+`crates/tombox-ps3/src/boot.rs` preflight wording, `installer/notice.rtf`,
+`docs/DEVELOPMENT_LOG.md` and `AI_README.md`.

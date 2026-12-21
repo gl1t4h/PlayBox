@@ -2112,3 +2112,56 @@ image.
   files deleted before the final reply. The commit also includes the
   pre-existing uncommitted 2026-12-19/2026-12-20 PS3 work (`imports.rs`,
   `spu.rs`, modified source and docs).
+
+---
+
+## 2026-12-20 - Minimal cellSpurs cellSpursJobGuardInitialize
+
+### Changes
+
+- `ppc.rs`: added `CELL_SPURS_JOB_GUARD_SIZE = 0x80`,
+  `CELL_SPURS_MAX_WORKLOAD2 = 32`, `hle_cell_spurs_job_guard_initialize` and a
+  dispatch arm for `cellSpurs` NID `0x68aaeba9`. Low 32 bits of r3-r5 are
+  jobChain, jobGuard and notifyCount, and low 8 bits of r6/r7 are
+  requestSpuCount and autoReset; high bits ignored. Check order: null jobChain
+  or jobGuard returns `CELL_SPURS_JOB_ERROR_NULL_POINTER` `0x80410a11`; either
+  pointer not 128-byte aligned returns `CELL_SPURS_JOB_ERROR_ALIGN`
+  `0x80410a10`; the mapped 0x110-byte job chain is required (else loud
+  `Error::Execution`) and `workloadId` at +0x74 >= 32 returns
+  `CELL_SPURS_JOB_ERROR_INVAL` `0x80410a02`; the mapped 0x80-byte job guard is
+  required (else loud `Error::Execution`), then zeroed and filled with
+  `ncount0` +0x00 and `ncount1` +0x04 = notifyCount, `jobChain` +0x08,
+  `requestSpuCount` +0x10 and `autoReset` +0x20 zero-extended to u32, `zero`
+  +0x30 = 0, returning 0 in r3. Errors leave the guard untouched. No job chain
+  or guard is executed.
+- `imports.rs`: marks NID `0x68aaeba9` (`cellSpursJobGuardInitialize`)
+  implemented and promotes the next blocker `cellSpurs` NID `0x00af2519` to
+  `pub const NID_CELL_SPURS_JOB_GUARD_RESET: u32 = 0x00af_2519`, named
+  `cellSpursJobGuardReset` in `nid_name` (no handler).
+- Added three `exec::tests` tests:
+  `hle_cell_spurs_job_guard_initialize_records_guard_fields`,
+  `hle_cell_spurs_job_guard_initialize_validates_order_and_state` and
+  `hle_cell_spurs_job_guard_initialize_unmapped_pointers_fail_loudly`; 243 unit
+  tests and 4 integration tests pass.
+- Real EBOOT: `ps3-run ... --max-steps 100000000` calls
+  `cellSpursJobGuardInitialize(0x40087a00, 0x4008c080, 1, 0, 1)` at 70,639,516
+  instructions (stub `0xe76e8c`, HLE PC `0x3f01024c`, LR `0xa0a774`;
+  r3=`0x40087a00` job chain pointer, r4=`0x4008c080` job guard pointer, r5=1
+  notifyCount, r6=0 requestSpuCount, r7=1 autoReset, r8=4, r9=`0x7ffef950`,
+  r10=5, r11=5, r12=`0x3f000498`, r29=0); it succeeds, clearing/filling the
+  0x80-byte job guard and returning 0. Execution continues 17 instructions to
+  70,639,533 and stops loudly at `cellSpurs` NID `0x00af2519`
+  (`cellSpursJobGuardReset`, stub `0xe76d2c`, HLE PC `0x3f010220`, LR
+  `0xa0a72c`; r3=`0x4008c080` job guard pointer, r4=`0x4008c080`, r5=0, r6=0,
+  r7=1, r8=4, r9=`0x7ffef950`, r10=5, r11=5, r12=`0x3f000440`, r29=0), exit 1.
+- Docs updated: `README.md`, `CLAUDE.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/TECHNICAL_DEBT.md`, `docs/GTA_IV_ANALYSIS.md`,
+  `docs/PS3_RESEARCH.md` (section 8t), `crates/tombox-ps3/src/boot.rs`
+  preflight wording, `installer/notice.rtf`, `docs/DECISIONS.md` (PS3-ADR-039)
+  and `AI_README.md`.
+- Checks: `cargo test --release --locked -p tombox-ps3` passes (243 unit
+  tests, 4 integration tests), `cargo build --release --locked -p tombox-ps3
+  --bin ps3-inspect --bin ps3-run --bin ps3-boot` passes, `cargo build --release
+  --locked -p tombox-launcher` passes, `cargo test --release --locked -p
+  tombox-launcher` passes (11 tests), and `git diff --check` passes; temporary
+  files deleted before the final reply.
